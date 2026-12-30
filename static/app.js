@@ -1045,6 +1045,26 @@ document.addEventListener("click", (event) => {
     $("#upgrade-strip").hidden = true;
   }
 });
+document.addEventListener("click", async (event) => {
+  const btn = event.target.closest && event.target.closest("[data-test-pool-entry]");
+  if (!btn || btn.disabled) return;
+  const old = btn.textContent;
+  btn.disabled = true; btn.textContent = "正在检测已保存的 API…";
+  try {
+    const pool = await api("POST", "/api/model-pool/entries/" +
+      encodeURIComponent(btn.dataset.testPoolEntry) + "/test-connectivity",
+      {}, { timeoutMs: 60000 });
+    const r = pool.connectivity_result || {};
+    toast(r.ok ? ("检测通过" + (r.synced_lines && r.synced_lines.length
+      ? "，已自动同步到线：" + r.synced_lines.join("、") : ""))
+      : ("检测失败：" + (r.detail || "见模型池状态")));
+    await loadSetup();
+    if (typeof loadModelPool === "function") loadModelPool();
+  } catch (e) {
+    toast("检测失败：" + (e.message || e));
+    btn.disabled = false; btn.textContent = old;
+  }
+});
 async function loadSetup() {
   const box = $("#setup-checks");
   try {
@@ -1062,7 +1082,9 @@ async function loadSetup() {
           <div class="check-main">
             <span class="check-name">${esc(c.name || c.id)}</span>
             <span class="tag ${c.ok ? "tag-ok" : "tag-bad"}">${c.ok ? "通过" : "未通过"}</span>
+            ${c.connectivity_status && c.connectivity_status !== "ok" ? `<span class="tag tag-warn">${esc({saved_untested:"已保存，未检测",failed:"已保存，检测失败",expired:"检测已过期",not_saved:"未保存"}[c.connectivity_status] || c.connectivity_status)}</span>` : ""}
             ${c.detail ? `<div class="check-detail">${esc(fmtValue(c.detail))}${esc(translateDetail(c.detail))}</div>` : ""}
+            ${c.action && c.action.type === "test_pool_entry" ? `<div class="form-actions"><button type="button" class="btn btn-primary" data-test-pool-entry="${esc(c.action.entry_id)}">${esc(c.action.label || "一键检测已保存的 API")}</button></div>` : ""}
             ${!c.ok ? `<div class="check-fix"><strong>怎么补齐：</strong>${esc(c.fix || CHECK_GUIDANCE[c.id] || "见下方补齐指引。")}${c.fix && CHECK_GUIDANCE[c.id] ? '<details class="check-guidance-fold"><summary>详细说明</summary>' + esc(CHECK_GUIDANCE[c.id]) + "</details>" : ""}</div>` : ""}
           </div>
         </div>`).join("");
@@ -6240,6 +6262,7 @@ function renderModelPool() {
           ${e.locked_model ? `<span class="tag tag-warn">已锁定 ${esc(e.locked_model)}</span>` : '<span class="tag tag-ok">自动调配</span>'}
           <span class="tag ${e.models_count ? "tag-ok" : "tag-gray"}">可用模型 ${e.models_count || 0} 个</span>
           ${nonChatCount ? `<span class="tag tag-warn">非对话 ${nonChatCount} 个已排除</span>` : ""}
+          <span class="tag ${e.connectivity_status === "ok" ? "tag-ok" : e.connectivity_status === "failed" ? "tag-bad" : "tag-warn"}">${esc(e.connectivity_label || "已保存，未检测")}</span>
         </div>
         <p class="pool-entry-meta">配置模型 <span class="mono">${esc(e.model)}</span> · Key ${esc(e.api_key_masked || "未填")}
           · 今日 ${e.usage_today.requests} 次 / ${e.usage_today.tokens} token${e.remaining_requests_est != null ? `，剩约 ${e.remaining_requests_est} 次` : ""}
@@ -6247,12 +6270,14 @@ function renderModelPool() {
           · 敏感任务${e.allow_sensitive ? "可跑（主力）" : "不跑"}
           ${e.models_fetched_at ? `· 模型列表拉取于 ${esc(e.models_fetched_at)}` : "· 尚未拉取模型列表（填 Key 后自动拉取，或点刷新）"}
           ${e.last_error ? `<br><span class="warn-text">${esc(e.last_error)}</span>` : ""}
-          ${e.models_error ? `<br><span class="warn-text">模型列表：${esc(e.models_error)}</span>` : ""}</p>
+          ${e.models_error ? `<br><span class="warn-text">模型列表：${esc(e.models_error)}</span>` : ""}
+          ${e.connectivity_detail ? `<br><span class="${e.connectivity_status === "ok" ? "ok-text" : "warn-text"}">${esc(e.connectivity_label || "")}：${esc(e.connectivity_detail)}${e.connectivity_checked_at ? "（" + esc(e.connectivity_checked_at) + "）" : ""}</span>` : ""}</p>
         ${models.length ? `<details><summary>可用模型列表（${models.length} 个，自动调配从中选）</summary>
           <div class="pool-model-chips">${models.map(m =>
             `<span class="pool-model-chip${e.locked_model === m.id ? " is-locked" : ""}${m.chat_capable === false ? " is-nonchat" : ""}">${esc(m.id)}${m.chat_capable === false ? " · 非对话" : ""}</span>`).join("")}</div>
           ${nonChatCount ? '<p class="muted small-note">带「非对话」的是文档解析/语音/图像等模型，自动调配不会把对话任务派给它们。</p>' : ""}</details>` : ""}
         <div class="pool-entry-actions">
+          <button type="button" class="btn btn-small btn-primary" data-pool-test-conn="${esc(e.id)}">一键检测</button>
           <button type="button" class="btn btn-small" data-pool-refresh="${esc(e.id)}">刷新可用模型</button>
           <label>锁定模型 <select data-pool-lock="${esc(e.id)}">${lockOptions.join("")}</select></label>
           <button type="button" class="btn btn-small" data-pool-edit="${esc(e.id)}">编辑</button>
@@ -6333,6 +6358,25 @@ function renderModelPool() {
       poolData = await api("DELETE", "/api/model-pool/entries/" + btn.dataset.poolDel);
       renderModelPool();
     }));
+  document.querySelectorAll("[data-pool-test-conn]").forEach(btn =>
+    btn.addEventListener("click", async () => {
+      const box = document.getElementById("pool-test-result");
+      btn.disabled = true; btn.textContent = "正在检测…";
+      try {
+        poolData = await api("POST", "/api/model-pool/entries/" +
+          encodeURIComponent(btn.dataset.poolTestConn) + "/test-connectivity",
+          {}, { timeoutMs: 60000 });
+        const r = poolData.connectivity_result || {};
+        renderModelPool();
+        if (box) box.innerHTML = r.ok
+          ? `<p class="ok-text">检测通过：${esc(r.detail || "")}${r.synced_lines && r.synced_lines.length ? "<br>已自动同步到线：" + esc(r.synced_lines.join("、")) : ""}</p>`
+          : `<p class="warn-text">已保存，检测失败：${esc(r.detail || "")}<br>核对 Key/模型名/余额后点一键重新检测，不用重复保存。</p>`;
+        loadSetup();
+      } catch (e) {
+        if (box) box.innerHTML = `<p class="warn-text">检测失败：${esc(e.message || e)}</p>`;
+        btn.disabled = false; btn.textContent = "一键检测";
+      }
+    }));
   document.querySelectorAll("[data-pool-refresh]").forEach(btn =>
     btn.addEventListener("click", () => refreshPoolModels(btn.dataset.poolRefresh, btn)));
   document.querySelectorAll("[data-pool-lock]").forEach(sel =>
@@ -6397,9 +6441,13 @@ document.addEventListener("DOMContentLoaded", () => {
       });
       f.api_key.value = "";
       renderModelPool();
+      const connR = poolData.connectivity_result || {};
       document.getElementById("pool-test-result").innerHTML =
-        '<p class="ok-text">已保存到模型池，正在自动拉取该服务商可用模型…</p>' +
+        (connR.ok
+          ? `<p class="ok-text">已保存并自动检测通过：${esc(connR.detail || "")}${connR.synced_lines && connR.synced_lines.length ? "<br>已自动同步到线：" + esc(connR.synced_lines.join("、")) : "<br>新建线时会自动带入，向导连通性已通过。"}<br>正在自动拉取可用模型…</p>`
+          : `<p class="warn-text">已保存到模型池，但自动检测失败：${esc(connR.detail || "见条目状态")}<br>不用重复保存，核对后点条目上「一键检测」即可。</p>`) +
         fakeIpNoteHtml(poolData);
+      loadSetup();
       const saved = (poolData.entries || []).find(e => e.id === editingId)
         || (poolData.entries || []).find(e => !prevIds.has(e.id));
       if (saved && saved.has_api_key) {
