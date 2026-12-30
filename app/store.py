@@ -20,6 +20,7 @@ import os
 import shutil
 import sqlite3
 import sys
+import threading
 import time
 import uuid
 from datetime import date, datetime, timedelta
@@ -355,6 +356,10 @@ class Store:
         self.schema_backup = None
         self.upgrade_status = self._run_upgrade()
         self.startup_recovery = self._recover_startup()
+        if self.upgrade_status.get("deferred"):
+            # v1.6.5：后端先就绪，迁移后台延期重试，不堵启动窗口
+            threading.Thread(target=self._deferred_upgrade_retry,
+                             daemon=True, name="upgrade-retry").start()
 
     @property
     def knowledge_root(self):
@@ -544,11 +549,11 @@ class Store:
     def _wait_db_writable(self, paths, attempts=None, delay=None):
         if attempts is None:
             attempts = int(os.environ.get(
-                "MLA_UPGRADE_LOCK_ATTEMPTS", "6"))
+                "MLA_UPGRADE_LOCK_ATTEMPTS", "2"))
         if delay is None:
-            delay = float(os.environ.get("MLA_UPGRADE_LOCK_DELAY", "2"))
+            delay = float(os.environ.get("MLA_UPGRADE_LOCK_DELAY", "1"))
         """迁移前探写锁：残留旧后端吸收写库时等待其释放（busy_timeout
-        每轮 5 秒 + 间隔重试，总计约 40 秒），避免一上来就迁移失败
+        快速探锁（默认约数秒）后延期后台重试，避免堵住启动窗口
         中止启动。返回仍被锁的路径列表（空=可写）。"""
         locked = []
         for path in paths:
@@ -576,6 +581,27 @@ class Store:
                     else:
                         time.sleep(delay)
         return locked
+
+    def _deferred_upgrade_retry(self):
+        """迁移延期后台重试：锁释放后自动完成，不用重开软件。"""
+        try:
+            interval = float(os.environ.get(
+                "MLA_UPGRADE_RETRY_SECONDS", "30"))
+        except ValueError:
+            interval = 30
+        for _ in range(40):
+            time.sleep(max(1, interval))
+            try:
+                status = self._run_upgrade()
+            except Exception:
+                continue
+            self.upgrade_status = status
+            if not status.get("deferred"):
+                try:
+                    self.startup_recovery = self._recover_startup()
+                except Exception:
+                    pass
+                return
 
     def _run_upgrade(self):
         """启动升级保障：识别旧版→整批备份→增量迁移→校验/回滚。
@@ -652,7 +678,7 @@ class Store:
         # 迁移前探锁：等残留旧后端（吸收/任务写库）释放
         locked_paths = self._wait_db_writable(
             [self.global_db] + [p for p, _i in line_infos] + [kb_db])
-        if locked_paths and not schema_old:
+        if locked_paths:
             # 结构已最新，仅版本记录/索引衔接待补：延期不中止启动
             for step in steps:
                 if step["status"] == "pending":
@@ -665,7 +691,8 @@ class Store:
                                        if previous_version else "旧版本（未记录）"),
                 "to_version": VERSION, "fresh_install": not existing,
                 "migrated_this_start": False, "show_progress": True,
-                "deferred": True, "locked_paths": locked_paths,
+                "deferred": True, "schema_old": schema_old,
+                "locked_paths": locked_paths,
                 "percent": 50, "steps": steps, "backup_path": "",
                 "retained_backups": [], "storage_mode": self.storage_mode,
                 "data_dir": str(self.root),
@@ -684,12 +711,6 @@ class Store:
                             "或运行 _internal 里的一键修复。"),
                 "completed_at": _now(),
             }
-        if locked_paths and schema_old:
-            raise RuntimeError(
-                "数据库正被上次未退出的进程占用，结构迁移无法进行。"
-                "请在任务管理器结束残留的 pythonw.exe（本软件的旧"
-                "后端），或运行 _internal 里的一键修复，再重新打开；"
-                "数据与知识库没有丢失。被占用：" + "、".join(locked_paths))
         backup_path = ""
         state_existed = (self.root / upgrade_mod.STATE_FILE).is_file()
         try:
