@@ -493,3 +493,7 @@ Store 迁移前 _wait_db_writable 探锁等待重试、连接 busy_timeout
 启动恢复写操作同步延期），结构需迁移时白话报错。新增
 tests/test_upgrade_locked164.py 3 项。指导用户任务管理器结束
 pythonw 再开，或覆盖本版后双击（启动器自动清理残留）。
+
+## v1.6.5 压缩包带版本号（2026-12-30）
+
+便携/源码 zip 文件名含版本号，Release 资产、SHA256SUMS、更新器匹配同步，兼容旧名与 GitHub 转名，源码包不误选。
