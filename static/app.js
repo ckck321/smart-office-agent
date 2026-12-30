@@ -7714,6 +7714,8 @@ function renderAutoUpdateStrip(data, job) {
   const auth = data && data.auto && data.auto.auth_required;
   const key = ready ? ("ready:" + ((pending && pending.version) || job.version || ""))
     : auth ? "auth" : active ? "active" : "";
+  const topRestart = $("#btn-top-update-restart");
+  if (topRestart) topRestart.hidden = !ready;
   if (!key || key === autoUpdateDismissed) { strip.hidden = true; return; }
   strip.hidden = false;
   const title = $("#auto-update-title"), msg = $("#auto-update-message");
@@ -7722,7 +7724,7 @@ function renderAutoUpdateStrip(data, job) {
   if (ready) {
     title.textContent = "新版已准备好，重启自动更新";
     msg.textContent = ((pending && pending.version) || job.version || "") +
-      " 已自动下载校验完成。点立即重启，或下次打开自动完成；数据与知识库保留。";
+      " 已自动下载校验完成。点本横幅右侧「立即重启更新」，或下次打开自动完成；数据与知识库保留。";
     if (restart) restart.hidden = false;
     if (wrap) wrap.hidden = true;
   } else if (auth) {
@@ -7756,9 +7758,8 @@ async function loadUpdateStatus() {
     renderUpdateJob(data.job);
     renderAutoUpdateStrip(data, data.job);
     if (data.pending) {
-      resultBox($("#update-result"), true,
-        "<strong>新版 " + esc(data.pending.version) + " 已准备好，重启自动更新。</strong>" +
-        "点顶部「立即重启更新」，或下次启动自动完成，数据与知识库保留。");
+      // 只保留顶部一条横幅（含按钮），设置区不再重复同一提示。
+      const rb = $("#update-result"); if (rb) rb.innerHTML = "";
     } else if (data.last_check) {
       renderUpdateCheck(data.last_check);
     }
@@ -7840,17 +7841,18 @@ function bindUpdateCenter() {
         : "自动更新已关：只在点检查更新时查。");
     } catch (e) { toast("保存失败：" + fmtValue(e.message)); }
   });
-  const restartBtn = $("#btn-auto-update-restart");
-  if (restartBtn) restartBtn.addEventListener("click", async () => {
-    restartBtn.disabled = true;
+  const restartBtns = [$("#btn-auto-update-restart"),
+    $("#btn-top-update-restart")].filter(Boolean);
+  restartBtns.forEach((restartBtn) => restartBtn.addEventListener("click", async () => {
+    restartBtns.forEach((b) => { b.disabled = true; });
     try {
       const r = await api("POST", "/api/update/restart", {});
       toast(r.message || "正在重启自动更新…");
     } catch (e) {
       toast("重启失败：" + fmtValue(e.message));
-      restartBtn.disabled = false;
+      restartBtns.forEach((b) => { b.disabled = false; });
     }
-  });
+  }));
   const laterBtn = $("#btn-auto-update-later");
   if (laterBtn) laterBtn.addEventListener("click", () => {
     const strip = $("#auto-update-strip");
