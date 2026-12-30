@@ -1862,3 +1862,12 @@ input[type="checkbox"]{width:17px;height:17px;min-height:17px;accent-color:var(-
 .brand-title{display:flex;align-items:center;gap:6px;flex-wrap:nowrap}
 .version-chip{margin-left:0}
 @media(max-width:900px){.brand-title{font-size:14px}}
+
+/* v1.5.8 更新横幅：按钮就在横幅内、醒目且不被挤出 */
+.auto-update-strip{flex-wrap:wrap;align-items:center}
+.auto-update-actions{display:flex;gap:10px;flex-wrap:wrap;margin-left:auto;flex:none}
+.auto-update-actions .btn{min-height:40px;padding:0 18px;font-weight:700;white-space:nowrap}
+#btn-auto-update-restart{font-size:15px;box-shadow:0 4px 14px rgba(0,0,0,.25)}
+#btn-top-update-restart{font-weight:700;white-space:nowrap}
+@media (max-width:760px){.auto-update-actions{margin-left:0;width:100%}
+  .auto-update-actions .btn{flex:1}}
