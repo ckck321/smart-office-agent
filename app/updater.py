@@ -505,12 +505,24 @@ def request_restart(data_root, root=None):
     except (OSError, ValueError):
         version = ""
     req = {"version": version,
-           "requested_at": time.strftime("%Y-%m-%dT%H:%M:%S")}
-    (root_path / "update-restart-request.json").write_text(
-        json.dumps(req, ensure_ascii=False), encoding="utf-8")
+           "requested_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+           "requested_epoch": int(time.time())}
+    target = root_path / "update-restart-request.json"
+    try:
+        # 原子写：启动器监视到文件时内容必完整，不读到半截。
+        tmp = target.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(req, ensure_ascii=False),
+                       encoding="utf-8")
+        tmp.replace(target)
+        if not target.is_file():
+            raise OSError("重启请求文件未落盘")
+    except OSError as e:
+        raise ValidationError(
+            "重启请求没写成功（%s）。请直接关闭软件窗口再重新打开，"
+            "下次启动会自动完成更新，数据与知识库保留。" % e)
     return {"ok": True, "version": version,
             "message": "正在重启并自动更新，数据与知识库保留；"
-                       "如窗口未自动重开，双击软件图标即可。"}
+                       "如 10 秒内窗口未自动重开，请关闭窗口再重新打开。"}
 
 
 def safe_extract(zip_path, dest):
