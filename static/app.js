@@ -7809,7 +7809,10 @@ function renderUpdateCheck(d) {
     (d.notes ? "<br><span class=\"muted\">" +
       esc(String(d.notes).slice(0, 600)) + "</span>" : ""));
 }
+let updateCenterBound = false;
 function bindUpdateCenter() {
+  if (updateCenterBound) return; // 防重复绑定导致多次请求/定时器叠加
+  updateCenterBound = true;
   const save = $("#btn-update-save"), check = $("#btn-update-check"),
     install = $("#btn-update-install"), top = $("#btn-check-update");
   if (top) top.addEventListener("click", async () => {
@@ -7875,13 +7878,42 @@ function bindUpdateCenter() {
   const restartBtns = [$("#btn-auto-update-restart"),
     $("#btn-top-update-restart")].filter(Boolean);
   restartBtns.forEach((restartBtn) => restartBtn.addEventListener("click", async () => {
-    restartBtns.forEach((b) => { b.disabled = true; });
+    // 即时反馈：按钮变「正在重启…」+ 横幅提示，绝不点了像没反应。
+    restartBtns.forEach((b) => {
+      b.disabled = true;
+      if (!b.dataset.oldText) b.dataset.oldText = b.textContent;
+      b.textContent = "正在重启更新…";
+    });
+    const stripMsg = $("#auto-update-message");
+    if (stripMsg) stripMsg.textContent =
+      "正在重启并自动更新，窗口马上会关掉重开，数据与知识库保留…";
+    toast("正在重启并自动更新…");
     try {
-      const r = await api("POST", "/api/update/restart", {});
+      const r = await api("POST", "/api/update/restart", {},
+        {timeoutMs: 10000});
       toast(r.message || "正在重启自动更新…");
+      if (stripMsg) stripMsg.textContent = r.message ||
+        "正在重启并自动更新…";
+      // 10 秒后窗口还在，说明启动器没响应：白话兜底并恢复按钮。
+      setTimeout(() => {
+        restartBtns.forEach((b) => {
+          b.disabled = false; b.textContent = "再试一次重启更新";
+        });
+        const m = "窗口还没重开：请直接关闭软件窗口再重新打开，" +
+          "下次启动会自动完成更新，数据与知识库保留。";
+        if (stripMsg) stripMsg.textContent = m;
+        showBanner(m, "warn");
+        toast(m);
+      }, 10000);
     } catch (e) {
-      toast("重启失败：" + fmtValue(e.message));
-      restartBtns.forEach((b) => { b.disabled = false; });
+      const m = "重启更新失败：" + fmtValue(e.message) +
+        "。可直接关闭软件窗口再重新打开，下次启动会自动完成更新。";
+      toast(m); showBanner(m, "warn");
+      if (stripMsg) stripMsg.textContent = m;
+      restartBtns.forEach((b) => {
+        b.disabled = false;
+        b.textContent = b.dataset.oldText || "立即重启更新";
+      });
     }
   }));
   const laterBtn = $("#btn-auto-update-later");
