@@ -159,3 +159,46 @@ class GithubUpdateTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VersionedPackageNameTest(unittest.TestCase):
+    """v1.6.5：压缩包文件名带版本号，更新器认新名且兼容旧名。"""
+
+    def test_build_and_release_names_carry_version(self):
+        from app.version import VERSION_LABEL
+        build = Path("packaging/build_portable.py").read_text(
+            encoding="utf-8")
+        release = Path("packaging/release.py").read_text(encoding="utf-8")
+        self.assertIn(
+            'f"智能办公室Agent-Windows便携版-{VERSION_LABEL}.zip"', build)
+        self.assertIn(
+            'f"智能办公室Agent-源码-{VERSION_LABEL}.zip"', build)
+        self.assertIn(
+            'f"智能办公室Agent-Windows便携版-{VERSION_LABEL}.zip"', release)
+        self.assertIn(
+            'f"智能办公室Agent-源码-{VERSION_LABEL}.zip"', release)
+        self.assertRegex(VERSION_LABEL, r"^v\d+\.\d+\.\d+$")
+
+    def test_select_asset_versioned_and_github_renamed(self):
+        rel = {"tag_name": "v1.6.5", "assets": [
+            {"name": "智能办公室Agent-源码-v1.6.5.zip"},
+            {"name": "Agent-Windows-v1.6.5.zip"},
+            {"name": "SHA256SUMS.txt"}]}
+        self.assertEqual(updater.select_asset(rel)["name"],
+                         "Agent-Windows-v1.6.5.zip")
+        rel2 = {"tag_name": "v1.6.5", "assets": [
+            {"name": "智能办公室Agent-源码-v1.6.5.zip"},
+            {"name": "智能办公室Agent-Windows便携版-v1.6.5.zip"}]}
+        self.assertEqual(
+            updater.select_asset(rel2)["name"],
+            "智能办公室Agent-Windows便携版-v1.6.5.zip")
+
+    def test_select_asset_compat_old_name_never_source(self):
+        rel = {"tag_name": "v1.6.4", "assets": [
+            {"name": "智能办公室Agent-源码.zip"},
+            {"name": "智能办公室Agent-Windows便携版.zip"}]}
+        self.assertEqual(updater.select_asset(rel)["name"],
+                         "智能办公室Agent-Windows便携版.zip")
+        only_source = {"tag_name": "v1.6.5", "assets": [
+            {"name": "智能办公室Agent-源码-v1.6.5.zip"}]}
+        self.assertIsNone(updater.select_asset(only_source))
