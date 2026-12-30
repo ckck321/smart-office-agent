@@ -107,7 +107,7 @@ CREATE TABLE IF NOT EXISTS tasks(
   receipt_type TEXT DEFAULT '', receipt_manual INTEGER NOT NULL DEFAULT 0,
   review_history TEXT DEFAULT '[]', priority TEXT DEFAULT 'normal',
   deliverable TEXT DEFAULT '', quality TEXT DEFAULT '',
-  heartbeat_at TEXT DEFAULT '');
+  heartbeat_at TEXT DEFAULT '', model_dispatch TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS costs(
   id TEXT PRIMARY KEY, amount_cny REAL, description TEXT DEFAULT '',
   task_id TEXT DEFAULT '', date TEXT NOT NULL, created_at TEXT NOT NULL,
@@ -154,7 +154,8 @@ _LINE_MIGRATIONS = {
               "priority": "TEXT DEFAULT 'normal'",
               "deliverable": "TEXT DEFAULT ''",
               "quality": "TEXT DEFAULT ''",
-              "heartbeat_at": "TEXT DEFAULT ''"},
+              "heartbeat_at": "TEXT DEFAULT ''",
+              "model_dispatch": "TEXT DEFAULT ''"},
     "costs": {"cost_known": "INTEGER NOT NULL DEFAULT 1",
               "usage_json": "TEXT DEFAULT ''", "model": "TEXT DEFAULT ''",
               "entry_kind": "TEXT DEFAULT 'actual'"},
