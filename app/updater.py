@@ -184,14 +184,32 @@ def _asset_checksum(release, asset):
 
 
 def select_asset(release):
+    """选便携包资产：优先带本版版本号的 Windows 便携包，兼容旧名。
+
+    资产名形如 智能办公室Agent-Windows便携版-v1.6.5.zip；GitHub 可能
+    把中文转成 Agent-Windows-v1.6.5.zip，两者都要认。源码包
+    （含「源码」/source，或 GitHub 转名后的 Agent-vX.Y.Z.zip 这类
+    无 windows/portable 标识者）绝不能误选为更新包。
+    """
     assets = release.get("assets") or []
     zips = [a for a in assets
             if str(a.get("name") or "").lower().endswith(".zip")]
-    for key in ("Windows便携版", "portable", "windows"):
-        for a in zips:
-            if key.lower() in str(a.get("name") or "").lower():
+    def name(a):
+        return str(a.get("name") or "").lower()
+    portable = [a for a in zips
+                if "源码" not in name(a) and "source" not in name(a)
+                and any(k in name(a) for k in
+                        ("windows便携版", "便携版", "portable", "windows"))]
+    tag = str(release.get("tag_name") or "").strip().lower()
+    if tag:
+        for a in portable:
+            if tag in name(a):
                 return a
-    return zips[0] if zips else None
+    for key in ("windows便携版", "便携版", "portable", "windows"):
+        for a in portable:
+            if key in name(a):
+                return a
+    return None
 
 
 def check_update(data_root, opener=None):
