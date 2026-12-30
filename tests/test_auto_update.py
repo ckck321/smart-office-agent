@@ -52,7 +52,9 @@ class AutoUpdateTest(unittest.TestCase):
         self.assertFalse(r["auth_required"])
         self.assertFalse(updater.status(self.data)["auto"]["auth_required"])
     def test_restart_request_and_apply_preserves(self):
-        soft=self.root/"soft4"; (soft/"data").mkdir(parents=True); (soft/"knowledge").mkdir(); (soft/"_internal").mkdir()
+        soft=self.root/"soft4"; (soft/"data").mkdir(parents=True); (soft/"knowledge").mkdir()
+        for rel in updater.REQUIRED_PROGRAM_FILES:
+            f=soft/rel; f.parent.mkdir(parents=True,exist_ok=True); f.write_bytes(b"old")
         (soft/"data"/"keep.txt").write_text("数据"); (soft/"knowledge"/"keep.txt").write_text("知识")
         (soft/"智能办公室Agent.exe").write_bytes(b"old")
         with self.assertRaises(ValidationError): updater.request_restart(self.data,root=soft)
@@ -81,3 +83,49 @@ class AutoUpdateTest(unittest.TestCase):
         launcher=(root/"packaging"/"launcher"/"main.go").read_text(encoding="utf-8")
         self.assertIn("update-restart-request.json",launcher)
 if __name__=="__main__": unittest.main()
+
+
+class UpdateApplyV160Test(unittest.TestCase):
+    """v1.6.0 端到端模拟升级：旧版→新版版本号变化、资料保留、
+    残缺包拒绝且旧版完好、状态白话汇总。"""
+    def setUp(self):
+        self.td=tempfile.TemporaryDirectory(); self.root=Path(self.td.name)
+        self.soft=self.root/"soft"; (self.soft/"data").mkdir(parents=True)
+        (self.soft/"knowledge").mkdir()
+        for rel in updater.REQUIRED_PROGRAM_FILES:
+            f=self.soft/rel; f.parent.mkdir(parents=True,exist_ok=True); f.write_bytes(b"old")
+        (self.soft/"_internal/app/version.py").write_text('VERSION = "1.5.8"')
+        (self.soft/"data"/"keep.txt").write_text("数据")
+        (self.soft/"knowledge"/"keep.txt").write_text("知识")
+    def tearDown(self): self.td.cleanup()
+    def test_old_to_new_version_and_preserve(self):
+        zp=self.root/"pkg.zip"; make_portable_zip(zp, version="1.6.0")
+        updater.apply_package(zp, self.soft, expect_version="v1.6.0")
+        self.assertIn('VERSION = "1.6.0"',
+            (self.soft/"_internal/app/version.py").read_text())
+        self.assertEqual((self.soft/"data"/"keep.txt").read_text(),"数据")
+        self.assertEqual((self.soft/"knowledge"/"keep.txt").read_text(),"知识")
+        updater.validate_program_tree(self.soft, "1.6.0")
+    def test_incomplete_package_rejected_old_intact(self):
+        zp=self.root/"bad.zip"
+        with zipfile.ZipFile(zp,"w") as z:
+            z.writestr("智能办公室Agent-Windows便携版/智能办公室Agent.exe",b"new")
+            z.writestr("智能办公室Agent-Windows便携版/_internal/app/version.py",'VERSION = "1.6.0"')
+        with self.assertRaises(ValidationError):
+            updater.apply_package(zp, self.soft, expect_version="v1.6.0")
+        updater.validate_program_tree(self.soft, "1.5.8")
+    def test_status_summary_plain(self):
+        (self.soft/"update-pending.json").write_text(json.dumps(
+            {"version":"v1.6.0","attempts":2}))
+        (self.soft/"update-result.json").write_text(json.dumps(
+            {"ok":False,"message":"文件被占用，已回滚"}))
+        import os
+        old=os.environ.get("MLA_PORTABLE_ROOT")
+        os.environ["MLA_PORTABLE_ROOT"]=str(self.soft)
+        try:
+            st=updater.status(self.soft/"data")
+        finally:
+            if old is None: os.environ.pop("MLA_PORTABLE_ROOT",None)
+            else: os.environ["MLA_PORTABLE_ROOT"]=old
+        self.assertIn("已重试 2 次", st["summary"]["message"])
+        self.assertIn("文件被占用", st["summary"]["message"])
