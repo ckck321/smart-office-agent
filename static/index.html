@@ -1,0 +1,938 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="ink">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<!-- 本地写请求令牌：由后端在首页注入 content，前端以 X-MLA-Token 头回传 -->
+<meta name="mla-token" content="">
+<title>智能办公室 Agent</title>
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+</head>
+<body>
+<div id="app">
+  <aside id="sidebar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5 21 8.2l-9 4.7-9-4.7z"/><path d="m3.6 12.4 8.4 4.4 8.4-4.4"/><path d="m3.6 16.4 8.4 4.4 8.4-4.4"/></svg></div>
+      <div class="brand-text">
+        <div class="brand-title">智能办公室 Agent <span class="version-chip" data-app-version>v1.5.6</span></div>
+        <div class="brand-sub">派活 · 岗位 · 知识库 · 运营</div>
+      </div>
+    </div>
+    <div id="gate-badge" class="gate-badge gate-unknown">正在检测运行条件…</div>
+    <nav id="main-nav" aria-label="主导航">
+      <div class="nav-group">工作台</div>
+      <button class="nav-item" data-view="office" title="办公室"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="12.5" rx="2"/><path d="M9 20.5h6M12 16.5v4"/></svg><span class="nav-label">办公室</span></button>
+      <button class="nav-item" data-view="lines" title="业务线"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="5" r="2.4"/><circle cx="6" cy="19" r="2.4"/><circle cx="18" cy="7" r="2.4"/><path d="M6 7.4v9.2M18 9.4c0 4.6-6.4 3.4-9.6 6"/></svg><span class="nav-label">业务线</span></button>
+      <button class="nav-item" data-view="tasks" title="任务"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11"/><path d="m3.5 6 1.2 1.2L7 4.8M3.5 12l1.2 1.2L7 10.8M3.5 18l1.2 1.2L7 16.8"/></svg><span class="nav-label">任务</span></button>
+      <button class="nav-item" data-view="approvals" title="审批"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3.2 19 5.8v5.4c0 4.6-2.9 7.7-7 9.6-4.1-1.9-7-5-7-9.6V5.8z"/><path d="m9 11.8 2.1 2.1 4-4.2"/></svg><span class="nav-label">审批</span><span id="nav-approval-count" class="nav-count" hidden></span></button>
+      <button class="nav-item" data-view="interactions" title="跨线交互"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h13.5M14.5 4 17.5 7l-3 3M20 17H6.5M9.5 14l-3 3 3 3"/></svg><span class="nav-label">跨线交互</span></button>
+      <div class="nav-group">资源</div>
+      <button class="nav-item" data-view="knowledge" title="知识库"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4.5A1.5 1.5 0 0 1 6.5 3H19v15H6.7A1.7 1.7 0 0 0 5 19.7z"/><path d="M5 19.5A1.5 1.5 0 0 1 6.5 18H19v3H6.5A1.5 1.5 0 0 1 5 19.5z"/></svg><span class="nav-label">知识库</span><span id="nav-kb-count" class="nav-count nav-count-soft" hidden></span></button>
+      <button class="nav-item" data-view="capabilities" title="能力包"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 4 7v10l8 4 8-4V7z"/><path d="M4 7l8 4 8-4M12 11v10"/></svg><span class="nav-label">能力包</span></button>
+      <button class="nav-item" data-view="mcp" title="MCP 市场"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16l-1.2 12.2a1.8 1.8 0 0 1-1.8 1.6H7a1.8 1.8 0 0 1-1.8-1.6z"/><path d="M8.5 10V6.5a3.5 3.5 0 0 1 7 0V10"/></svg><span class="nav-label">MCP 市场</span></button>
+      <button class="nav-item" data-view="modelpool" title="模型池"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3.2"/><path d="M12 2.8v3M12 18.2v3M2.8 12h3M18.2 12h3M5.5 5.5l2.1 2.1M16.4 16.4l2.1 2.1M18.5 5.5l-2.1 2.1M7.6 16.4l-2.1 2.1"/></svg><span class="nav-label">模型池</span></button>
+      <div class="nav-group">系统</div>
+      <button class="nav-item" data-view="operations" title="运营中心"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19V9M10 19V5M16 19v-8M21 19H3"/><path d="m4 9 6-4 6 6 4-3"/></svg><span class="nav-label">运营中心</span></button>
+      <button class="nav-item" data-view="dashboard" title="总控台"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="9" rx="1.6"/><rect x="13.5" y="3.5" width="7" height="5" rx="1.6"/><rect x="13.5" y="11.5" width="7" height="9" rx="1.6"/><rect x="3.5" y="15.5" width="7" height="5" rx="1.6"/></svg><span class="nav-label">总控台</span></button>
+      <button class="nav-item" data-view="setup" title="首次向导"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h9M17.5 7H20M4 17h3.5M12 17h8"/><circle cx="15.2" cy="7" r="2.2"/><circle cx="9.7" cy="17" r="2.2"/></svg><span class="nav-label">首次向导</span></button>
+      <button class="nav-item" data-view="integrations" title="设置与集成"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 3v2.5M12 18.5V21M3 12h2.5M18.5 12H21M5.6 5.6l1.8 1.8M16.6 16.6l1.8 1.8M18.4 5.6l-1.8 1.8M7.4 16.6l-1.8 1.8"/></svg><span class="nav-label">设置与集成</span></button>
+      <button class="nav-item" data-view="sample" title="样品自检"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5h8.5L19 8v12.5H6z"/><path d="M14.5 3.5V8H19M9.2 12.2h5.6M9.2 15.8h5.6"/></svg><span class="nav-label">样品自检</span></button>
+    </nav>
+    <div class="sidebar-foot">
+      <p class="app-version-line">智能办公室 Agent <span data-app-version>v1.5.6</span></p>
+      <p>多条线独立运营、默认隔离；跨线开关打开即授权。</p>
+      <p class="muted-light">服务仅监听本机 127.0.0.1。模型 Key 只保存在本机配置中，界面不回显明文。</p>
+      <button id="btn-refresh-all" class="btn btn-ghost-light btn-block">刷新全部状态</button>
+    </div>
+  </aside>
+
+  <main id="content">
+    <header id="topbar">
+      <div>
+        <h1 id="page-title">首次设置向导</h1>
+        <p id="page-subtitle" class="muted">正在读取真实检测结果…</p>
+      </div>
+      <div id="topbar-actions">
+        <div id="global-status" aria-live="polite" title="状态中心：真实状态汇总">
+          <span class="gstat gstat-ready" id="gstat-ready">检测中…</span>
+          <span class="gstat" id="gstat-running">执行中 —</span>
+          <span class="gstat" id="gstat-approvals">待审批 —</span>
+          <span class="gstat" id="gstat-cost">今日成本 —</span>
+          <span class="gstat" id="gstat-kb">知识库 —</span>
+          <span class="gstat" id="gstat-health">健康度 —</span>
+          <span class="gstat" id="gstat-sample" hidden>样品校验运行中</span>
+        </div>
+        <div id="display-toggles">
+          <button type="button" class="btn btn-small" id="btn-search"
+            title="全局搜索（Ctrl+K）">搜索</button>
+          <button type="button" class="btn btn-small" id="btn-check-update"
+            title="从你的 GitHub 仓库检查新版本">检查更新</button>
+          <button type="button" class="btn btn-small" id="btn-notifications"
+            title="通知中心">通知<span id="notif-count" class="nav-count" hidden></span></button>
+          <div class="theme-switcher">
+            <button type="button" id="theme-switcher-btn" class="theme-switcher-btn"
+              aria-haspopup="menu" aria-expanded="false" title="切换界面主题">
+              <span class="theme-dot theme-dot-ink" id="theme-switcher-dot" aria-hidden="true"></span>
+              <span id="theme-switcher-label">主题 · 墨夜</span>
+              <span class="theme-switcher-caret" aria-hidden="true">▾</span>
+            </button>
+            <div id="theme-menu" class="theme-menu" role="menu" aria-label="界面主题" hidden></div>
+          </div>
+          <label class="toggle-chip" title="关闭后只显示 2D 状态卡，状态信息完整保留">
+            <input type="checkbox" id="toggle-3d" checked> 3D 场景</label>
+          <label class="toggle-chip" title="关闭动效后场景静止，只按真实状态摆姿态">
+            <input type="checkbox" id="toggle-motion" checked> 动效</label>
+        </div>
+      </div>
+    </header>
+
+    <div class="status-strip">
+      <div id="global-banner" class="banner" hidden></div>
+      <button type="button" class="status-action" data-goto="setup">去设置向导 →</button>
+    </div>
+    <div id="key-expiry-strip" class="status-strip key-expiry-strip" hidden>
+      <div id="key-expiry-text" class="banner banner-warn" role="status"></div>
+      <button type="button" class="status-action" id="btn-key-recheck">一键重新检测</button>
+    </div>
+    <div id="upgrade-strip" class="upgrade-strip" hidden role="status" aria-live="polite">
+      <div class="upgrade-main">
+        <strong id="upgrade-title">升级迁移完成</strong>
+        <span id="upgrade-message"></span>
+        <div class="upgrade-progress" aria-label="升级迁移进度"><span id="upgrade-progress-bar"></span></div>
+        <div id="upgrade-steps" class="upgrade-steps"></div>
+        <div id="upgrade-backup" class="upgrade-backup"></div>
+      </div>
+      <button type="button" class="status-action" id="btn-upgrade-dismiss">知道了</button>
+    </div>
+    <div id="auto-update-strip" class="upgrade-strip auto-update-strip" hidden role="status" aria-live="polite">
+      <div class="upgrade-main">
+        <strong id="auto-update-title">新版已准备好，重启自动更新</strong>
+        <span id="auto-update-message"></span>
+        <div class="upgrade-progress" id="auto-update-progress-wrap" hidden><span id="auto-update-progress-bar"></span></div>
+      </div>
+      <button type="button" class="btn btn-primary btn-small" id="btn-auto-update-restart">立即重启更新</button>
+      <button type="button" class="btn btn-small" id="btn-auto-update-later">下次启动再说</button>
+    </div>
+    <div id="toast" class="toast" hidden role="status"></div>
+
+
+    <!-- 0. 3D 办公室总览：岗位数动态生成，状态绑定后端真实数据 -->
+    <section id="view-office" class="view" hidden>
+      <div id="office-info-panel" class="office-info-panel" aria-live="polite">
+        <div class="oip-card oip-wide"><div class="oip-head"><h3>进行中任务</h3><button class="btn btn-small" data-goto="tasks">全部任务</button></div><div id="oip-active"><p class="empty">正在读取…</p></div></div>
+        <div class="oip-card"><div class="oip-head"><h3>本线健康度</h3><button class="btn btn-small" data-goto="operations">运营中心</button></div><div id="oip-health"><p class="empty">正在读取…</p></div></div>
+        <div class="oip-card oip-actions"><div class="oip-head"><h3>快捷操作</h3></div>
+          <div class="oip-action-grid">
+            <button class="btn btn-primary" id="oip-dispatch">＋ 派活</button>
+            <button class="btn" id="oip-new-line">新建业务线</button>
+            <button class="btn" data-goto="knowledge">吸收资料</button>
+            <button class="btn" data-goto="operations">一键诊断</button>
+          </div>
+          <div id="oip-onboarding"></div>
+        </div>
+      </div>
+      <div id="office-layout">
+        <aside id="office-lines" class="card office-panel">
+          <div class="card-head"><h2>业务线</h2>
+            <button class="btn btn-small" data-goto="lines">管理</button></div>
+          <div id="office-line-list"><p class="empty">正在加载…</p></div>
+          <p class="muted small-note">每条线独立运营、默认隔离。切换业务线，办公室会按该线实际分配的岗位重新生成工位。</p>
+        </aside>
+        <div id="office-stage">
+          <div id="office-stage-head">
+            <div>
+              <h2 id="office-line-title">办公室</h2>
+              <p id="office-line-sub" class="muted small-note">正在读取岗位与任务状态…</p>
+            </div>
+            <div class="btn-row">
+              <button class="btn btn-primary" id="btn-office-dispatch">＋ 派活</button>
+              <button class="btn btn-small" id="btn-office-open-line">进入该线</button>
+              <button class="btn btn-small" id="btn-office-refresh">刷新状态</button>
+            </div>
+          </div>
+          <div id="office-3d-wrap">
+            <div id="office-3d"></div>
+            <div id="office-labels"></div>
+            <div id="office-3d-hint">点右上角「＋ 派活」给岗位派任务 · 拖动旋转 · 滚轮缩放 · 气泡绑定真实任务状态</div>
+            <div id="office-3d-fallback" hidden>
+              <p><strong>3D 场景已关闭或当前环境不支持 WebGL。</strong></p>
+              <p class="muted">下方 2D 状态卡保留全部岗位与真实状态信息，可正常工作；需要时在顶部重新打开「3D 场景」。</p>
+            </div>
+          </div>
+          <div id="office-role-cards"></div>
+        </div>
+        <aside id="office-inspector" class="card office-panel">
+          <h2>岗位详情</h2>
+          <div id="office-inspector-body"><p class="empty">选择业务线后，这里显示本线汇总；点状态卡查看单个岗位详情，点「＋ 派活」给岗位派任务。</p></div>
+        </aside>
+      </div>
+      <div class="card" id="office-timeline-card">
+        <div class="card-head"><h2>任务时间线</h2>
+          <span class="muted small-note" id="office-updated"></span></div>
+        <div id="office-timeline"><p class="empty">暂无任务</p></div>
+      </div>
+    </section>
+
+    <!-- 1. 首次设置向导（首屏引导；未就绪只锁定智能体执行） -->
+    <section id="view-setup" class="view">
+      <div id="setup-lock-note" class="card card-warn">
+        <h2>运行条件未全部满足：智能体任务执行已锁定，其余功能可用</h2>
+        <p>本软件没有降级或模拟模式。未就绪时你可以查看已有数据、建线、改设置与岗位卡、建任务单、处理审批等准备工作；只有<strong>智能体任务执行</strong>（及启动线）会被锁定，并会说明缺什么。补齐下表未通过项后点「重新检测」。</p>
+      </div>
+      <div class="card setup-steps" id="setup-steps">
+        <h2>第一次使用只需完成 2 步</h2>
+        <ol class="setup-step-list">
+          <li><strong>第 1 步：确认本地沙箱</strong><span>在下方「沙箱模式」区勾选“我已阅读并理解上述风险”，点「保存沙箱模式」。</span><button type="button" class="btn" data-scroll-to="sandbox-settings">去第 1 步 ↓</button></li>
+          <li><strong>第 2 步：填写模型 API Key</strong><span>在下方「模型配置」区选服务商、填 API Key 和模型名，点「检测并保存到线」。</span><button type="button" class="btn" data-scroll-to="model-settings">去第 2 步 ↓</button></li>
+        </ol>
+        <p class="muted small-note">两步都通过后上方检测表全部变绿，智能体执行自动解锁。其余检测项（Python 运行时、数据目录、DeerFlow 内置代码）随软件内置，正常应直接通过。</p>
+      </div>
+      <div id="setup-ready-note" class="card card-ok" hidden>
+        <h2>全部检测已通过</h2>
+        <p>运行条件就绪，可以进入总控台。模型或沙箱状态变化时，执行会重新锁定并说明原因（查看与准备工作不受影响）。</p>
+        <button class="btn btn-primary" data-goto="dashboard">进入总控台</button>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>环境与连通性检测</h2>
+          <button id="btn-recheck-setup" class="btn">重新检测</button>
+        </div>
+        <div id="setup-checks"><p class="empty">正在调用 GET /api/setup/status …</p></div>
+        <div id="setup-meta" class="muted"></div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card" id="model-settings">
+          <h2>第 2 步 · 模型配置：填 API Key，检测并保存</h2>
+          <p class="muted">选服务商预设或手填接口地址，填 Key 与模型名，并选择保存到已有线或新建首条线。点按钮后后端会真实请求模型服务检测连通性，检测通过才保存到该线并标记已验证；检测失败不会保存、不会覆盖已有好配置。Key 只存本机配置，不回显明文、不写日志。</p>
+          <form id="form-check-model">
+            <label>服务商预设
+              <select id="model-preset">
+                <option value="custom">自定义（OpenAI 兼容接口）</option>
+                <option value="deepseek">DeepSeek</option>
+                <option value="doubao">豆包（火山方舟）</option>
+                <option value="openai">OpenAI</option>
+              </select>
+            </label>
+            <p id="model-preset-note" class="muted small-note"></p>
+            <details class="advanced-field" id="setup-base-url-fold">
+              <summary>接口地址（选了服务商预设会自动填，一般不用改）</summary>
+              <label>接口地址（服务商给的网址）
+                <input name="base_url" type="url" placeholder="例如 https://api.deepseek.com" autocomplete="off">
+              </label>
+            </details>
+            <label class="check-row-label"><input type="checkbox" name="allow_local">
+              这是本地 / 内网模型（Ollama、公司内网等地址在本机或局域网时勾选；公网服务商不要勾）</label>
+            <label>API Key
+              <input name="api_key" type="password" placeholder="输入模型服务的 API Key" autocomplete="off" required>
+            </label>
+            <label>模型名
+              <input name="model" type="text" placeholder="例如 deepseek-flash" autocomplete="off" required>
+            </label>
+            <hr>
+            <h3>保存到哪条线</h3>
+            <label>保存到已有线
+              <select id="setup-save-line"><option value="">（不选择则新建线）</option></select>
+            </label>
+            <label>或新建线名称
+              <input id="setup-new-line-name" type="text" placeholder="例如 我的第一条线">
+            </label>
+            <label>新线模板
+              <select id="setup-new-line-template">
+                <option value="blank">空白线</option>
+                <option value="invoice_ocr">文档 / OCR 发票台账</option>
+                <option value="ecommerce_content">电商内容包</option>
+                <option value="research_report">研究报告</option>
+              </select>
+            </label>
+            <div id="setup-template-preview" class="template-preview"></div>
+            <p class="muted small-note">新建线默认每日预算 20 元（可在建线后到线设置修改）。预算设 0 不是不限额，而是零预算。</p>
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary" id="btn-check-model">检测并保存到线</button>
+            </div>
+          </form>
+          <div id="check-model-result" aria-live="polite"></div>
+        </div>
+
+        <div>
+          <div class="card">
+            <h2>补齐指引（模型 Key）</h2>
+            <h3>模型 API Key</h3>
+            <ol class="plain guidance">
+              <li>DeepSeek：官方平台 <span class="mono">platform.deepseek.com</span> 注册并创建 API Key，接口地址 <span class="mono">https://api.deepseek.com</span>，模型名 <span class="mono">deepseek-flash</span>（旧名 deepseek-chat 已下线，不要填）。</li>
+              <li>豆包（火山方舟）：官方控制台 <span class="mono">console.volcengine.com</span> 开通方舟并创建 API Key，接口地址 <span class="mono">https://ark.cn-beijing.volces.com/api/v3</span>，模型名填控制台的模型名或接入点 ID。</li>
+              <li>OpenAI：官方平台 <span class="mono">platform.openai.com</span> 创建 API Key，接口地址 <span class="mono">https://api.openai.com/v1</span>，模型名如 <span class="mono">gpt-4o-mini</span>。</li>
+              <li>费用由服务商按用量计费，请先在服务商后台设好额度/告警；本软件每条线默认每日预算 20 元，超预算会拦截执行并停线。</li>
+              <li>检测失败时先核对：地址是否带 <span class="mono">/v1</span>（豆包为 <span class="mono">/api/v3</span>）、Key 是否完整复制、模型名是否存在、账户是否有余额。</li>
+            </ol>
+          </div>
+
+          <details class="card fold-card" id="sample-selfcheck-card" open>
+            <summary><h2>本地校验自检（样品台账）</h2><span class="fold-hint">展开 / 收起</span></summary>
+            <p><span class="tag tag-info">本地确定性计算</span></p>
+            <p>用内置 8 张模拟票据真实跑一遍本地校验引擎，产出台账文件与异常清单，用于确认本地计算与落盘正常。</p>
+            <p class="warn-text"><strong>注意：这不是智能体执行。</strong>它不调用模型、不经过 DeerFlow，不能证明模型与沙箱已就绪；样品只能从这个入口运行，真实发票任务必须提供真实 records，不会用样品数据代替。</p>
+            <div class="form-actions">
+              <button id="btn-sample-selfcheck" class="btn">运行样品台账自检</button>
+            </div>
+            <div id="sample-selfcheck-result" aria-live="polite"></div>
+          </details>
+        </div>
+      </div>
+
+
+      <details class="card fold-card" id="model-pool-card" open>
+        <summary><h2>模型池 · 免费优先，无缝切换到主力</h2><span class="fold-hint">展开 / 收起</span></summary>
+        <p class="muted">填一个主力 API，再把各平台官方免费额度加进来：调用先走免费，额度耗尽/限速/报错自动切换下一家，最后兜底主力，任务不中断。敏感任务只走主力；免费层只跑非敏感任务（部分免费层会记录提示词）。免费 Key 必须你自己在官网注册后填入，软件不搜集任何人的 Key。</p>
+        <div id="model-pool-main-hint"></div>
+        <h3>免费额度清单（按推荐顺序，国内易注册优先）</h3>
+        <div id="model-pool-catalog"><p class="empty">正在读取清单…</p></div>
+        <h3>我的模型池（优先级数字越小越先用，主力放最后）</h3>
+        <div id="model-pool-entries"><p class="empty">暂无条目</p></div>
+        <form id="form-pool-entry">
+          <input type="hidden" name="id">
+          <input type="hidden" name="provider_key">
+          <label>名称<input name="name" required placeholder="例如 智谱免费 / DeepSeek 主力"></label>
+          <label>类型<select name="kind">
+            <option value="free">免费额度</option>
+            <option value="backup">备用（付费）</option>
+            <option value="main">主力 API（敏感任务+兜底）</option>
+          </select></label>
+          <details class="advanced-field" id="pool-base-url-fold">
+            <summary>接口地址（点清单「填入表单」会自动填，一般不用改）</summary>
+            <label>接口地址（服务商给的网址）<input name="base_url" placeholder="https://…"></label>
+          </details>
+          <label class="check-row-label"><input type="checkbox" name="allow_local">
+            这是本地 / 内网模型（地址在本机或局域网时勾选；公网服务商不要勾）</label>
+          <label>模型名<input name="model" required placeholder="以服务商控制台为准"></label>
+          <label>API Key（你自己注册的，编辑时留空不改）<input name="api_key" type="password" autocomplete="off" placeholder="填入 Key，只存本机"></label>
+          <details class="advanced-field">
+            <summary>更多设置（优先级 / 每日上限，一般不用改）</summary>
+            <label>优先级（数字越小越先用）<input name="priority" type="number" value="50" min="1" max="999"></label>
+            <label>每日请求上限（0=不设，本地记账估算）<input name="daily_request_cap" type="number" value="0" min="0"></label>
+            <label>每日用量上限（Token，0=不设）<input name="daily_token_cap" type="number" value="0" min="0"></label>
+          </details>
+          <label class="switch-row"><span>允许跑敏感任务（硬规则：只有主力可以，免费/备用勾了也无效）</span>
+            <input type="checkbox" name="allow_sensitive"></label>
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary">保存到模型池</button>
+            <button type="button" class="btn" id="btn-pool-test">测试路由（真实调用一次）</button>
+            <button type="button" class="btn" id="btn-pool-test-sensitive">测试敏感路由（只走主力）</button>
+          </div>
+        </form>
+        <div id="pool-test-result" aria-live="polite"></div>
+        <label class="switch-row"><span>允许免费层处理业务描述（白话优化/岗位生成；关闭时这些只走主力。开启有数据风险：免费层可能记录内容）</span>
+          <input type="checkbox" id="pool-allow-free-business"></label>
+        <label class="switch-row"><span>允许免费层跑任务执行（关闭时任务只走主力；开启后任务免费优先、耗尽自动切换。任务含客户资料时不要开）</span>
+          <input type="checkbox" id="pool-allow-free-tasks"></label>
+        <h3>用量与切换日志</h3>
+        <div id="model-pool-events"><p class="empty">暂无记录</p></div>
+      </details>
+
+      <details class="card fold-card" id="about-settings" open>
+        <summary><h2>关于</h2><span class="fold-hint">展开 / 收起</span></summary>
+        <p><strong>智能办公室 Agent</strong> <span class="version-chip" data-app-version>v1.5.6</span></p>
+        <p class="muted">多条业务线独立运营的智能体工作台：填内容自动生成岗位、3D 办公室看真实状态、开关式示例线与跨线交互、派活支持语音与上传资料。界面主题在页面右上角「主题」处切换，也可在上方主题卡里选，两处同步。</p>
+        <p class="muted">数据目录：<span class="mono" id="about-data-dir">读取中…</span></p>
+        <div id="update-center">
+          <h3>软件更新（GitHub）</h3>
+          <p class="muted small-note"><strong>全自动更新：</strong>不用手动。软件启动和每 6 小时后台自动检查 ckck321/smart-office-agent，有新版自动下载校验好，顶部提示你一键重启；不重启也没关系，下次打开自动完成。数据与知识库原样保留。</p>
+          <label class="switch-row"><span>自动检查并下载更新（默认开；关掉后只在点「检查更新」时查）</span>
+            <input type="checkbox" id="update-auto" checked></label>
+          <div class="token-guide" id="update-token-guide">
+            <p class="muted small-note"><strong>私有仓库只需授权一次，之后全自动：</strong>① 点下方链接打开 GitHub 创建只读 Token 页；② Repository access 只选 smart-office-agent；③ Permissions 里 Contents 选 Read-only；④ 生成后复制粘贴到下面 Token 框保存。Token 只存本机，不发聊天。若把仓库改成公开（Public），则免 Token 全自动，但任何人都能看到代码。</p>
+            <p><button type="button" class="btn btn-small" id="btn-update-token-link">打开 GitHub 创建只读 Token ↗</button></p>
+          </div>
+          <label>GitHub 仓库<input id="update-repo" value="ckck321/smart-office-agent" placeholder="ckck321/smart-office-agent" autocomplete="off"></label>
+          <label>私有仓库 Token（公开仓库留空）<input id="update-token" type="password" placeholder="留空不改；只存本机" autocomplete="off"></label>
+          <div class="form-actions">
+            <button type="button" class="btn" id="btn-update-save">保存仓库</button>
+            <button type="button" class="btn btn-primary" id="btn-update-check">检查更新</button>
+            <button type="button" class="btn" id="btn-update-install" hidden>下载并准备更新</button>
+          </div>
+          <div id="update-result" aria-live="polite"></div>
+          <div class="upgrade-progress" id="update-progress-wrap" hidden><span id="update-progress-bar"></span></div>
+          <p class="muted small-note" id="update-progress-text"></p>
+        </div>
+      </details>
+    </section>
+
+    <!-- 2. 总控台看板 -->
+    <section id="view-dashboard" class="view" hidden>
+      <div class="card" id="first-use-card">
+        <div class="card-head"><h2>首次使用清单</h2>
+          <span class="muted small-note">填 Key → 建线 → 派活 → 验收，四步走完就能跑</span></div>
+        <div id="first-use-checklist"><p class="empty">正在读取进度…</p></div>
+      </div>
+      <div id="dashboard-stats" class="stat-grid"></div>
+      <div class="card">
+        <div class="card-head"><h2>进行中任务</h2>
+          <span class="muted small-note">阶段进度：排队 → 执行 → 审查 → 完成（非完成百分比）</span></div>
+        <div id="dashboard-active"><p class="empty">正在读取…</p></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>各线状态</h2><button class="btn" data-goto="lines">管理线</button></div>
+        <div id="dashboard-lines"><p class="empty">暂无数据</p></div>
+      </div>
+      <div class="card" id="dashboard-anomalies-card" hidden>
+        <h2>异常提示</h2>
+        <div id="dashboard-anomalies"></div>
+      </div>
+    </section>
+
+    <!-- 3. 线管理 -->
+    <section id="view-lines" class="view" hidden>
+      <div class="card">
+        <div class="card-head"><h2>示例线（打开开关，立刻看效果）</h2>
+          <button id="btn-new-line-top" class="btn btn-primary">＋ 新建线</button></div>
+        <p class="muted">打开右侧开关即生成该示例线：岗位、示例任务真实落库，线列表与 3D 办公室马上能看到工位与任务流转（示例/人工状态如实标注，不冒充智能体执行）。关闭开关即停用并移除示例线。</p>
+        <div id="template-cards"><p class="empty">正在读取示例…</p></div>
+      </div>
+      <div class="grid-main-side">
+        <div class="card">
+          <div class="card-head"><h2>线列表</h2><button id="btn-refresh-lines" class="btn">刷新</button></div>
+          <div id="lines-table"><p class="empty">正在加载…</p></div>
+        </div>
+        <div>
+          <div class="card card-ok">
+            <h2>新建业务线（七步向导，建好不跑偏）</h2>
+            <p class="muted">七步引导：业务目标→输入渠道→流程→护栏→验收→岗位预览→试运行确认。每步有好/坏例子与实时质量评分，线宪章落库防跑偏，3D 办公室按实际岗位数显示工位。</p>
+            <div class="form-actions"><button id="btn-new-line-wizard" class="btn btn-primary">开始七步新建线向导</button></div>
+          </div>
+          <div class="card">
+            <h2>新建线（手动）</h2>
+            <form id="form-create-line">
+              <label>线名称<input name="name" required placeholder="例如 发票台账线"></label>
+              <label>目标<textarea name="goal" rows="3" placeholder="这条线要达成什么结果"></textarea></label>
+              <label>模板
+                <select name="template">
+                  <option value="blank">空白线</option>
+                  <option value="invoice_ocr">文档 / OCR 发票台账</option>
+                  <option value="ecommerce_content">电商内容包</option>
+                  <option value="research_report">研究报告</option>
+                </select>
+              </label>
+              <div id="create-template-preview" class="template-preview"></div>
+              <label>每日预算上限（元）
+                <input name="budget_daily_cny" type="number" min="0" step="0.01" value="20" required>
+              </label>
+              <p class="muted small-note">默认 20 元/日。设 0 是零预算（不是不限额），执行会被预算拦截。</p>
+              <div class="form-actions"><button class="btn btn-primary" type="submit">新建线</button></div>
+            </form>
+          </div>
+          <div class="card">
+            <h2>导入线配置</h2>
+            <p class="muted">粘贴此前导出的配置 JSON（导出文件不含 Key 明文，导入后需重新填写 Key 并检测）。导入前会先校验并预览，确认后才建线。</p>
+            <label>选择文件<input id="import-file" type="file" accept=".json,application/json"></label>
+            <label>或粘贴 JSON<textarea id="import-text" rows="6" placeholder='{"name":"…","goal":"…"}'></textarea></label>
+            <div class="form-actions"><button id="btn-import-line" class="btn">校验并预览导入</button></div>
+          </div>
+          <div class="card">
+            <h2>全量备份 / 恢复</h2>
+            <p class="muted">导出全部线、任务、成本与日志等数据用于换机或防误删。备份文件可能含业务数据，请妥善保管；恢复可能覆盖现有数据，导入前会预览并要求确认。</p>
+            <div class="form-actions">
+              <button id="btn-backup-export" class="btn">导出全量备份</button>
+            </div>
+            <label>恢复：选择备份文件<input id="backup-import-file" type="file" accept=".json,application/json"></label>
+            <label>或粘贴备份 JSON<textarea id="backup-import-text" rows="5"></textarea></label>
+            <div class="form-actions"><button id="btn-backup-import" class="btn btn-danger-outline">预览并恢复备份</button></div>
+            <div id="backup-result" aria-live="polite"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 线详情：设置 / 岗位卡 / 任务 / 共享收件箱 / 成本 / 日志 -->
+    <section id="view-line-detail" class="view" hidden>
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <button class="btn btn-small" data-goto="lines">← 返回线列表</button>
+            <h2 id="line-detail-title" class="inline-title">线详情</h2>
+            <span id="line-detail-status"></span>
+          </div>
+          <div class="btn-row">
+            <button id="btn-line-start" class="btn btn-small">启动</button>
+            <button id="btn-line-stop" class="btn btn-small">停止</button>
+            <button id="btn-line-clone" class="btn btn-small">复制线</button>
+            <button id="btn-line-export" class="btn btn-small">导出配置</button>
+            <button class="btn btn-small" data-quality-standards title="查看产出质量档位、模板库与各类型标准清单">质量标准</button>
+            <button id="btn-line-delete" class="btn btn-small btn-danger-outline">删除线（需审批）</button>
+          </div>
+        </div>
+        <div class="tabs" role="tablist">
+          <button class="tab active" data-tab="settings">线设置</button>
+          <button class="tab" data-tab="roles">岗位卡</button>
+          <button class="tab" data-tab="tasks">任务</button>
+          <button class="tab" data-tab="shared">共享收件箱</button>
+          <button class="tab" data-tab="costs">成本</button>
+          <button class="tab" data-tab="logs">结构化日志</button>
+          <button class="tab" data-tab="learning">自学习</button>
+        </div>
+
+        <div id="tab-settings" class="tab-panel">
+          <form id="form-line-settings">
+            <div class="grid-2">
+              <div>
+                <label>线名称<input name="name"></label>
+                <label>目标<textarea name="goal" rows="4"></textarea></label>
+                <label>验收标准<textarea name="acceptance" rows="4" placeholder="什么样算做完、由谁验收"></textarea></label>
+                <label>每日预算上限（元）<input name="budget_daily_cny" type="number" min="0" step="0.01" required></label>
+                <p class="muted small-note">默认 20 元/日。设 0 是零预算（不是不限额），执行会被预算拦截。清空不保存，必须填数字。</p>
+              </div>
+              <div>
+                <h3>模型配置 <span id="line-model-verified"></span></h3>
+                <label>服务商预设
+                  <select id="line-model-preset">
+                    <option value="custom">自定义（OpenAI 兼容接口）</option>
+                    <option value="deepseek">DeepSeek</option>
+                    <option value="doubao">豆包（火山方舟）</option>
+                    <option value="openai">OpenAI</option>
+                  </select>
+                </label>
+                <details class="advanced-field" id="line-base-url-fold">
+                  <summary>接口地址（一般不用改）</summary>
+                  <label>接口地址（服务商给的网址）<input name="base_url" type="url" autocomplete="off"></label>
+                </details>
+                <label class="check-row-label"><input type="checkbox" name="allow_local">
+                  这是本地 / 内网模型（地址在本机或局域网时勾选；公网服务商不要勾）</label>
+                <label>模型名<input name="model" autocomplete="off"></label>
+                <label>当前 Key（仅显示掩码）<input name="api_key_masked" readonly placeholder="未配置"></label>
+                <label>更换 / 重新输入 API Key（留空表示不更换；改地址或模型名时需重新输入并检测）<input name="api_key" type="password" autocomplete="off" placeholder="输入新 Key 才会更新"></label>
+                <p class="muted small-note">只改名称/目标/预算/权限等非模型字段时保存不会清零已验证状态；改模型配置时会在同一次保存里先真实检测、通过才保存。</p>
+                <h3>权限开关</h3>
+                <div id="permission-switches"></div>
+                <p class="muted">发布、付款、对外发送、删除、跨线等高风险动作无论开关如何都走人工审批。保存后会回读校验，未落库会明确报错。</p>
+              </div>
+            </div>
+            <div class="form-actions">
+              <button class="btn" type="button" id="btn-line-check-model">检测并保存模型配置</button>
+              <button class="btn btn-primary" type="submit">保存线设置</button>
+            </div>
+          </form>
+          <div id="line-settings-result" aria-live="polite"></div>
+        </div>
+
+        <div id="tab-roles" class="tab-panel" hidden>
+          <p class="muted">岗位不固定：分配几个岗位，3D 办公室就显示几个工位。可用模板/向导制定、根据业务描述自动生成，也可直接改职责、交付物、验收、形象与权限边界。没有交付物或验收标准的岗位不能保存为正式岗位。保存后会回读校验。</p>
+          <div id="roles-list"><p class="empty">正在加载岗位卡…</p></div>
+          <div class="form-actions">
+            <button id="btn-add-role" class="btn">制定新岗位（模板/向导）</button>
+            <button id="btn-auto-roles" class="btn">根据业务描述自动补充岗位</button>
+            <button id="btn-save-roles" class="btn btn-primary">保存全部岗位卡</button>
+          </div>
+          <div id="roles-result" aria-live="polite"></div>
+        </div>
+
+        <div id="tab-tasks" class="tab-panel" hidden>
+          <div class="grid-main-side">
+            <div>
+              <div class="card-head"><h3>任务单列表</h3><div class="btn-row"><button id="btn-dispatch-top" class="btn btn-primary btn-small">＋ 派活</button><button id="btn-refresh-tasks" class="btn btn-small">刷新</button></div></div>
+              <div id="tasks-table"><p class="empty">正在加载任务…</p></div>
+              <div id="task-detail"></div>
+            </div>
+            <div class="card card-inset">
+              <h3>派活（新建任务单）</h3>
+              <form id="form-create-task">
+                <label>标题<input name="title" required></label>
+                <label>目标<textarea name="goal" rows="3"></textarea></label>
+                <label>负责岗位（派给总控则由总控拆分，可在列表转派给具体岗位）
+                  <select name="assignee_role"></select>
+                </label>
+                <details class="advanced-field" id="task-more-options">
+                  <summary>更多选项（优先级 / 交付物 / 验收 / 票据记录）</summary>
+                <div class="grid-2">
+                  <label>优先级
+                    <select name="priority">
+                      <option value="high">高（优先处理）</option>
+                      <option value="normal" selected>中（正常排队）</option>
+                      <option value="low">低（有空再做）</option>
+                    </select>
+                  </label>
+                  <label>交付物要求<input name="deliverable" placeholder="例如 台账 Excel + 异常清单"></label>
+                </div>
+                <label>输入 / 素材说明<textarea name="input" rows="3"></textarea></label>
+                <label>验收标准<textarea name="acceptance" rows="3"></textarea></label>
+                <hr>
+                <h3>真实票据记录导入（发票任务必填）</h3>
+                <p class="muted small-note">真实发票任务必须提供真实票据记录，绝不会用内置样品代替。可粘贴 JSON 数组（如 <span class="mono">[{"date":"2026-12-01","vendor":"…","invoice_no":"…","item":"…","qty":1,"unit_price":100,"tax_rate":0.13,"total":113}]</span>）或带表头的 CSV（表头如 date,vendor,invoice_no,item,qty,unit_price,tax_rate,total，也支持中文表头 日期,供应商,发票号,项目,数量,单价,税率,金额）。</p>
+                <label>选择票据记录文件（.json / .csv）<input id="task-records-file" type="file" accept=".json,.csv,application/json,text/csv"></label>
+                <label>或粘贴票据记录<textarea id="task-records" rows="5" placeholder="粘贴 JSON 数组或 CSV 文本；非发票任务可留空"></textarea></label>
+                <div id="task-records-preview" class="muted small-note"></div>
+                </details>
+                <div class="form-actions"><button class="btn btn-primary" type="submit">派活（进入岗位队列）</button></div>
+              </form>
+            </div>
+          </div>
+        </div>
+
+        <div id="tab-shared" class="tab-panel" hidden>
+          <div class="card-head"><h3>共享收件箱（其他线共享给本线的素材）</h3><button id="btn-refresh-shared" class="btn btn-small">刷新</button></div>
+          <p class="muted">跨线开关打开后共享直接生效（未打开则经审批批准后生效），素材进入本线共享收件箱，在这里查看与取用。</p>
+          <div id="shared-inbox"><p class="empty">正在加载…</p></div>
+        </div>
+
+        <div id="tab-costs" class="tab-panel" hidden>
+          <div class="card-head"><h3>成本记录</h3><button id="btn-refresh-costs" class="btn btn-small">刷新</button></div>
+          <div id="costs-summary"></div>
+          <div id="costs-table"><p class="empty">正在加载成本…</p></div>
+        </div>
+
+        <div id="tab-learning" class="tab-panel" hidden>
+          <div class="card-head"><h3>自学习（哪里不好，自己调整）</h3>
+            <span class="btn-row"><button id="btn-learning-report" class="btn btn-small">生成复盘报告</button>
+            <button id="btn-refresh-learning" class="btn btn-small">刷新</button></span></div>
+          <p class="muted">打回、取消、改派、执行失败、超预算自动记为学习样本；
+          你的纠正沉淀为长期规则注入后续任务；小调整自动应用，大调整待你确认。</p>
+          <div id="learning-box"><p class="empty">正在加载自学习状态…</p></div>
+        </div>
+
+        <div id="tab-logs" class="tab-panel" hidden>
+          <div class="card-head"><h3>结构化日志（可回放）</h3><button id="btn-refresh-logs" class="btn btn-small">刷新</button></div>
+          <div id="logs-table"><p class="empty">正在加载日志…</p></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 7a. 跨线交互 -->
+    <section id="view-interactions" class="view" hidden>
+      <div class="card">
+        <h2>跨线交互开关（默认隔离，打开即授权）</h2>
+        <p class="muted">需要哪两条线交互，就把那一行的开关打开：打开后该方向的任务转交与共享素材直接生效，不再走审批单；关闭即恢复隔离。发布、付款、对外发送、删除仍走「审批中心」。开关动作会记入两条线的审计日志。</p>
+        <div id="cross-links"><p class="empty">正在读取跨线关系…</p></div>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <h2>发起任务转交</h2>
+          <form id="form-transfer">
+            <label>来源线<select name="from_line" class="line-select" required></select></label>
+            <label>目标线<select name="to_line" class="line-select" required></select></label>
+            <label>任务标题<input name="task_title" required></label>
+            <label>转交内容<textarea name="payload" rows="4" placeholder="背景、输入、期望产物"></textarea></label>
+            <label>目标（转交后任务的目标）<textarea name="goal" rows="2"></textarea></label>
+            <label>验收标准<textarea name="acceptance" rows="2"></textarea></label>
+            <div class="form-actions"><button class="btn btn-primary" type="submit">提交转交</button></div>
+          </form>
+        </div>
+        <div class="card">
+          <h2>共享素材</h2>
+          <form id="form-share">
+            <label>来源线<select name="from_line" id="share-from-line" class="line-select" required></select></label>
+            <label>目标线<select name="to_line" class="line-select" required></select></label>
+            <div class="card-head">
+              <h3>从来源线产物中挑选素材</h3>
+              <button type="button" class="btn btn-small" id="btn-refresh-share-artifacts">刷新产物列表</button>
+            </div>
+            <div id="share-artifact-list"><p class="empty">选择来源线后，这里会列出该线产物供挑选（不再手填路径）。</p></div>
+            <div class="form-actions"><button class="btn btn-primary" type="submit">提交共享</button></div>
+          </form>
+        </div>
+      </div>
+      <div id="interactions-result" aria-live="polite"></div>
+    </section>
+
+    <!-- 7b. 审批中心 -->
+    <section id="view-approvals" class="view" hidden>
+      <div class="card">
+        <h2>发起审批（发布 / 付款 / 对外发送）</h2>
+        <p class="muted">这三类动作批准后状态为「已批准，待人工执行」：系统只记录授权，不会自动发布、付款或对外发送，需人工到对应平台执行。</p>
+        <form id="form-create-approval">
+          <div class="grid-2">
+            <div>
+              <label>审批类型
+                <select name="type">
+                  <option value="publish">发布</option>
+                  <option value="payment">付款</option>
+                  <option value="send_external">对外发送</option>
+                </select>
+              </label>
+              <label>所属线（可选）<select name="line_id" id="approval-line-select"><option value="">（不指定）</option></select></label>
+              <label>标题<input name="title" required placeholder="例如 发布电商文案包到店铺 / 支付供应商货款"></label>
+            </div>
+            <div>
+              <label>金额（元，付款时必填）<input name="amount_cny" type="number" min="0" step="0.01"></label>
+              <label>接收方 / 渠道<input name="recipient" placeholder="例如 收款方名称、发布平台、客户邮箱"></label>
+              <label>内容摘要<textarea name="content" rows="3" required placeholder="要发布/付款/发送的具体内容，审批人据此判断"></textarea></label>
+            </div>
+          </div>
+          <div class="form-actions"><button class="btn btn-primary" type="submit">提交审批申请</button></div>
+        </form>
+        <div id="create-approval-result" aria-live="polite"></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><h2>审批单</h2><button id="btn-refresh-approvals" class="btn">刷新</button></div>
+        <p class="muted">发布、付款、对外发送批准后为「已批准，待人工执行」；删除、跨线转交、素材共享批准后由系统执行。拒绝时需填写理由。</p>
+        <div id="approvals-table"><p class="empty">正在加载审批单…</p></div>
+      </div>
+    </section>
+
+    <!-- 9. 样品台账自检（样品=模拟数据自检；示例=可打开看效果的示例线） -->
+    <section id="view-knowledge" class="view" hidden>
+      <div class="card">
+        <h2>知识库（本地资料，岗位自动参考）</h2>
+        <p class="muted">把公司文件、方案、图纸说明、规范放进来，软件自动提取、分段、建索引；建线派活执行时自动检索相关资料并标注引用出处。资料只存本机/软件文件夹，不上传。</p>
+        <div id="kb-stats" aria-live="polite"><p class="empty">加载中…</p></div>
+        <div id="kb-drop" class="kb-drop" tabindex="0">
+          <strong>拖拽文件到这里导入</strong>
+          <span class="muted">支持 PDF / Word / Excel / PPT / txt / md / csv / 图片，单文件 ≤50MB，重复文件自动去重</span>
+          <div class="form-actions">
+            <button class="btn btn-primary" id="kb-pick-files">选择文件导入</button>
+            <button class="btn" id="kb-pick-folder">选择文件夹导入</button>
+            <input type="file" id="kb-files" multiple hidden>
+            <input type="file" id="kb-folder" webkitdirectory hidden>
+          </div>
+        </div>
+        <div class="grid-3">
+          <label>导入分类<input id="kb-category" placeholder="例如 招投标 / 电气规范 / 公司制度"></label>
+          <label>标签（逗号分隔）<input id="kb-tags" placeholder="例如 报价,模板"></label>
+          <label class="check-line"><input type="checkbox" id="kb-sensitive"> 敏感资料（不外发免费模型）</label>
+        </div>
+        <div id="kb-import-progress" aria-live="polite"></div>
+      </div>
+      <div class="card">
+        <h2>吸收电脑资料（文档 + 图片）</h2>
+        <p class="muted">吸收方式默认<strong>手动</strong>：不打开自动开关，软件绝不自己搜集；只有点「立即吸收」才扫描。你手动打开自动后，才会立即并定时增量搜集，关掉立即停。已吸收的重复文件按内容指纹跳过，不重复搜集。</p>
+        <div class="switch-row"><span><strong>自动吸收</strong> <span class="muted small-note" id="kb-absorb-mode-note">当前：手动（默认）</span></span>
+          <label class="toggle-switch"><input type="checkbox" id="kb-absorb-auto"><span class="track"></span></label></div>
+        <div id="kb-scan-progress" aria-live="polite"></div>
+        <div class="grid-2">
+          <label>授权范围<select id="kb-source-scope"><option value="folder">指定文件夹</option><option value="full_disk">全盘（某个盘符）</option></select></label>
+          <label>路径<input id="kb-source-path" placeholder="文件夹如 D:\公司资料\招投标；全盘填 D:\"></label>
+          <label class="check-line"><input type="checkbox" id="kb-source-confirm"> 我明确授权软件扫描吸收这个范围（文档与图片）</label>
+          <label class="check-line" id="kb-fulldisk-line" hidden><input type="checkbox" id="kb-source-confirm-full"> 二次确认：扫描整个盘的文档与图片（系统/临时/敏感目录与软件自身目录自动避开）</label>
+        </div>
+        <div class="form-actions"><button class="btn" id="kb-source-preview">扫描清单预览</button><button class="btn btn-primary" id="kb-source-add">授权并添加</button><button class="btn" id="kb-scan-all">立即吸收全部授权范围</button></div>
+        <div id="kb-source-preview-result" aria-live="polite"></div>
+        <div id="kb-sources" aria-live="polite"></div>
+      </div>
+      <div class="card">
+        <h2>检索与资料</h2>
+        <div class="grid-2">
+          <label>搜索知识库<input id="kb-search" placeholder="例如 变压器容量 / 报价规则"></label>
+          <div class="form-actions"><button class="btn btn-primary" id="kb-search-btn">搜索</button></div>
+        </div>
+        <div id="kb-hits" aria-live="polite"></div>
+        <div id="kb-docs"><p class="empty">加载中…</p></div>
+      </div>
+      <div class="card">
+        <h2>数据存放</h2>
+        <div class="switch-row"><span><strong>数据随软件走（移动硬盘）</strong>
+          <span class="muted small-note" id="kb-storage-summary">加载中…</span></span>
+          <label class="toggle-switch"><input type="checkbox" id="kb-follow-software" checked><span class="track"></span></label></div>
+        <p class="muted small-note">提醒：移动硬盘丢了，已保存的 Key 也会一起丢，建议给硬盘加密。</p>
+      </div>
+    </section>
+    <section id="view-capabilities" class="view" hidden>
+      <div class="card">
+        <h2>能力包库（开源技能自动匹配）</h2>
+        <p class="muted">不用手动找：新建线时软件按业务描述自动推荐并赋予岗位；也可在这里分类浏览、搜索、安装，再赋予已有线的岗位。知识型内置即用；工具型在自动安装开启时（集成设置，默认开）建线确认后自动后台安装到隔离目录并样品自检，不用你手动装；重型给官方下载引导。许可证与风险逐项标注。</p>
+        <div class="form-actions">
+          <button class="btn" data-quality-standards>产出质量标准与模板库</button>
+          <span class="muted small-note">查看标准/高级/旗舰三档门禁阈值、交付模板库与各类型质量清单，并可生成样品文档。</span>
+        </div>
+        <div class="grid-2">
+          <label>搜索<input id="cap-search" placeholder="例如 招投标 / PLC / Modbus / CAD"></label>
+          <label>分类<select id="cap-category"><option value="">全部分类</option></select></label>
+        </div>
+        <div class="grid-2">
+          <label>粘贴 GitHub 链接新增能力包<input id="cap-custom-url" placeholder="https://github.com/owner/repo"></label>
+          <div class="form-actions"><button class="btn" id="cap-custom-add">核查并入库</button></div>
+        </div>
+        <details class="cap-five"><summary>SKILL.md 互通：导入外部技能（Agent Skills 标准）</summary>
+          <p class="muted small-note">粘贴 SKILL.md 全文（frontmatter 含 name/description + 正文）。软件先校验标准字段并扫描危险指令，有风险会先提示确认；导入后成为知识型能力包，可赋予岗位。每个能力包卡片上的「导出 SKILL.md」可把本软件能力包带到其他支持该标准的智能体。</p>
+          <label>SKILL.md 内容<textarea id="cap-skill-content" rows="6" placeholder="---&#10;name: my-skill&#10;description: 做什么、何时用&#10;---&#10;正文步骤…"></textarea></label>
+          <div class="form-actions"><button class="btn" id="cap-skill-import">校验并导入</button></div>
+        </details>
+        <div id="autoinstall-panel" aria-live="polite"></div>
+        <div id="cap-result" aria-live="polite"></div>
+        <div id="cap-list"><p class="empty">加载中…</p></div>
+      </div>
+    </section>
+    <section id="view-mcp" class="view" hidden>
+      <div class="card">
+        <h2>MCP 市场（精选目录 + 官方 Registry）</h2>
+        <p class="muted">搜索 MCP 服务器，查看许可证与权限风险，建线时按业务自动推荐并分配岗位：精选低风险项自动安装连通测试，中/高权限项须你确认权限后安装；也可在这里手动选装。离线时精选目录可用；在线搜索走官方 MCP Registry（registry.modelcontextprotocol.io，预览版接口）。</p>
+        <div class="grid-2">
+          <label>搜索<input id="mcp-search" placeholder="例如 飞书 / excel / 数据库 / 浏览器"></label>
+          <label>分类<select id="mcp-category"><option value="">全部分类</option></select></label>
+          <div class="form-actions">
+            <button class="btn btn-primary" id="mcp-search-btn">在线搜索</button>
+            <button class="btn" id="mcp-offline-btn">只看精选目录（离线）</button>
+          </div>
+        </div>
+        <p class="muted small-note" id="mcp-note">正在读取精选目录…</p>
+        <div id="autoinstall-panel-mcp" aria-live="polite"></div>
+        <div id="mcp-result" aria-live="polite"></div>
+        <div id="mcp-list"><p class="empty">加载中…</p></div>
+      </div>
+    </section>
+    <section id="view-integrations" class="view" hidden>
+      <div class="card">
+        <h2>集成设置（开源模块）</h2>
+        <p class="muted">每个模块开关与真实状态：检测不到就如实显示未安装并给官方引导，绝不假装可用。Mem0/OpenHands 默认关；LiteLLM 为可选路由后端（评估见 docs/LITELLM-EVALUATION.md），免费优先/敏感只走主力规则不变。</p>
+        <div id="integration-list"><p class="empty">加载中…</p></div>
+        <div id="integration-result" aria-live="polite"></div>
+      </div>
+      <div class="card">
+        <h2>本地模型（Ollama / Jan）</h2>
+        <p class="muted">检测本机 Ollama（11434）与 Jan（1337）真实运行状态，检测到的模型可一键加入模型池免费条目（排在云端免费层之前，数据不出本机）。</p>
+        <div class="form-actions"><button class="btn btn-primary" id="btn-local-models">检测本地模型</button></div>
+        <div id="local-models"><p class="empty">尚未检测。</p></div>
+      </div>
+      <div class="card">
+        <h2>Mem0 记忆 / OpenHands 编码执行器</h2>
+        <p class="muted">Mem0 启用并安装后可写入/召回本地长期记忆（data/mem0）；OpenHands 启用并安装后，软件制作线可提交编码任务，执行走审批并限定在本线目录。</p>
+        <div class="grid-2">
+          <label>记忆内容<input id="mem0-text" placeholder="例如 客户偏好：方案用中文、报价含税"></label>
+          <div class="form-actions"><button class="btn" id="btn-mem0-add">写入记忆</button>
+          <button class="btn" id="btn-mem0-search">召回测试</button></div>
+        </div>
+        <div class="grid-2">
+          <label>OpenHands 编码任务<input id="openhands-task" placeholder="例如 给本线写一个数据校验脚本并跑测试"></label>
+          <label>业务线<select id="openhands-line"></select></label>
+        </div>
+        <div class="form-actions"><button class="btn" id="btn-openhands-run">提交执行（先审批）</button></div>
+        <div id="integration-tools-result" aria-live="polite"></div>
+      </div>
+    </section>
+    <!-- v1.5 任务总览 -->
+    <section id="view-tasks" class="view" hidden>
+      <div class="card">
+        <div class="card-head"><h2>全部任务</h2>
+          <div class="btn-row">
+            <select id="tasks-filter" aria-label="任务状态筛选">
+              <option value="">全部状态</option><option value="running">执行中</option>
+              <option value="pending">待处理</option><option value="review">待审查</option>
+              <option value="rejected">已打回</option><option value="done">已完成</option>
+            </select>
+            <button class="btn btn-primary" id="btn-tasks-dispatch">＋ 派活</button>
+            <button class="btn btn-small" id="btn-tasks-refresh">刷新</button>
+          </div></div>
+        <div id="tasks-overview"><p class="empty">正在读取…</p></div>
+      </div>
+    </section>
+
+    <!-- v1.5 运营中心：诊断/向导/成本/预览/定时/备份/健康 -->
+    <section id="view-operations" class="view" hidden>
+      <div id="ops-hero" class="ops-hero">
+        <div><h2>运营中心</h2><p class="muted">诊断、成本、结果、定时、备份、健康度，一处看清。全部真实数据，不伪造余额。</p></div>
+        <div id="ops-hero-stats" class="ops-hero-stats"></div>
+      </div>
+      <div class="ops-tabs" role="tablist" aria-label="运营中心">
+        <button class="ops-tab active" data-ops-tab="diagnostics" role="tab">一键诊断</button>
+        <button class="ops-tab" data-ops-tab="onboarding" role="tab">3 分钟向导</button>
+        <button class="ops-tab" data-ops-tab="costs" role="tab">成本看板</button>
+        <button class="ops-tab" data-ops-tab="preview" role="tab">结果预览</button>
+        <button class="ops-tab" data-ops-tab="schedules" role="tab">定时任务</button>
+        <button class="ops-tab" data-ops-tab="backup" role="tab">备份恢复</button>
+        <button class="ops-tab" data-ops-tab="health" role="tab">线健康度</button>
+      </div>
+
+      <div class="ops-panel" data-ops-panel="diagnostics">
+        <div class="card">
+          <div class="card-head"><h2>一键诊断中心</h2>
+            <button class="btn btn-primary" id="btn-diagnostics-run">开始诊断</button></div>
+          <p class="muted">环境、Key、沙箱、依赖、知识库、模型池、磁盘、备份逐项真实检测；红色项锁定执行，黄色项不阻断，每项给出修复引导。</p>
+          <div id="diagnostics-result"><p class="empty">点「开始诊断」逐项检测。</p></div>
+        </div>
+      </div>
+
+      <div class="ops-panel" data-ops-panel="onboarding" hidden>
+        <div class="card">
+          <div class="card-head"><h2>首次运行 3 分钟向导</h2>
+            <button class="btn btn-small" id="btn-onboarding-dismiss">不再提醒</button></div>
+          <div id="onboarding-result"><p class="empty">正在读取…</p></div>
+        </div>
+      </div>
+
+      <div class="ops-panel" data-ops-panel="costs" hidden>
+        <div class="card">
+          <div class="card-head"><h2>成本余额看板</h2>
+            <div class="btn-row"><label>范围 <select id="costs-days">
+              <option value="1">今日</option><option value="7" selected>近 7 天</option>
+              <option value="30">近 30 天</option></select></label>
+            <button class="btn btn-small" id="btn-costs-refresh">刷新</button></div></div>
+          <div id="costs-result"><p class="empty">正在读取…</p></div>
+        </div>
+      </div>
+
+      <div class="ops-panel" data-ops-panel="preview" hidden>
+        <div class="card">
+          <div class="card-head"><h2>结果文件预览</h2>
+            <button class="btn btn-small" id="btn-results-refresh">刷新</button></div>
+          <p class="muted">文档、表格、图片、视频、PDF 直接在软件内看；点左侧文件，右侧预览。</p>
+          <div class="results-layout">
+            <div id="results-list"><p class="empty">正在读取…</p></div>
+            <div id="results-preview" class="results-preview"><p class="empty">选择一个结果文件预览。</p></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="ops-panel" data-ops-panel="schedules" hidden>
+        <div class="card">
+          <div class="card-head"><h2>定时任务 · 自动派活</h2></div>
+          <p class="muted">到点自动建任务单派给岗位；执行仍走门禁与审批，未就绪时排队，不假装执行。</p>
+          <form id="form-schedule" class="schedule-form">
+            <label>业务线<select name="line_id" class="line-select" required></select></label>
+            <label>任务标题<input name="title" required maxlength="200" placeholder="例如 每日整理昨日票据台账"></label>
+            <label>目的说明<input name="goal" placeholder="白话写清要做什么、交付什么"></label>
+            <label>负责岗位<input name="assignee_role" placeholder="留空由总控分配，如 制作"></label>
+            <label>频率<select name="freq"><option value="daily">每日</option><option value="weekly">每周</option></select></label>
+            <label>星期<select name="weekday"><option value="0">周一</option><option value="1">周二</option><option value="2">周三</option><option value="3">周四</option><option value="4">周五</option><option value="5">周六</option><option value="6">周日</option></select></label>
+            <label>时间<input name="at_time" type="time" value="09:00" required></label>
+            <label>交付物<input name="deliverable" placeholder="如 台账表格 + 异常清单"></label>
+            <div class="form-actions"><button class="btn btn-primary" type="submit">保存定时任务</button></div>
+          </form>
+          <div id="schedules-result"><p class="empty">正在读取…</p></div>
+        </div>
+      </div>
+
+      <div class="ops-panel" data-ops-panel="backup" hidden>
+        <div class="card">
+          <div class="card-head"><h2>自动备份提醒与一键恢复</h2>
+            <div class="btn-row">
+              <label>提醒周期（天）<input id="backup-reminder-days" type="number" min="1" max="90" value="7" style="width:72px"></label>
+              <button class="btn btn-small" id="btn-backup-settings">保存周期</button>
+              <button class="btn btn-primary" id="btn-backup-create">立即备份</button>
+            </div></div>
+          <div id="backup-result"><p class="empty">正在读取…</p></div>
+        </div>
+      </div>
+
+      <div class="ops-panel" data-ops-panel="health" hidden>
+        <div class="card">
+          <div class="card-head"><h2>线健康度看板</h2>
+            <button class="btn btn-small" id="btn-health-refresh">刷新</button></div>
+          <p class="muted">规则评分（真实状态推导，非 AI 判断）：状态、模型、预算、打回、失败、审批、质量。</p>
+          <div id="health-result"><p class="empty">正在读取…</p></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="view-sample" class="view" hidden>
+      <div class="card">
+        <h2>样品台账自检 · 发票校验</h2>
+        <p><span class="tag tag-info">本地确定性计算</span> <span class="muted">用内置 8 张模拟票据真实跑校验引擎，产出台账 CSV/XLSX 与异常清单。样品只从这里运行。</span></p>
+        <p class="warn-text">这是本地校验引擎的真实计算结果，不是模型智能体执行结果；票据为内置模拟数据。真实发票任务请到发票线建任务并导入真实票据记录。</p>
+        <div class="form-actions"><button id="btn-run-sample" class="btn btn-primary">一键运行样品</button></div>
+        <div id="sample-result" aria-live="polite"><p class="empty">尚未运行。运行后这里会显示异常清单与产物路径。</p></div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<div id="modal-backdrop" hidden>
+  <div id="modal" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <h2 id="modal-title">提示</h2>
+    <div id="modal-body"></div>
+    <div class="form-actions"><button id="modal-close" class="btn btn-primary">知道了</button></div>
+  </div>
+</div>
+
+<script src="app.js"></script>
+<script type="module" src="office3d.js"></script>
+</body>
+</html>
