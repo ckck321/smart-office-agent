@@ -463,3 +463,14 @@ exe 形态软件，内置 DeerFlow（MIT）+ 优秀开源组件优化；多条�
   暂停立即生效、继续时线程不在增量续吸。子进程结果写文件避免
   stdout 管道死锁。新增 tests/test_knowledge_watchdog161.py 5 项。
 - 指导用户：先暂停再继续恢复；更新后自动续吸不重复。
+
+## v1.6.2 立即重启更新修复（2026-12-30）
+- 用户 v1.6.0 点「立即重启更新」没反应。根因：go-webview2
+  Terminate()=PostQuitMessage 只投递调用线程，启动器监视
+  goroutine 直接调用主窗口收不到。修复 w.Dispatch 主线程
+  Terminate、atomic 标志、Edge 回退响应、残留请求后端启动前
+  清理、重拉 exe 设工作目录失败白话弹窗。
+- 前端即时反馈+10 秒未重开兜底+防重复绑定；后端重启请求
+  原子写失败白话。新增 tests/test_restart_update162.py。
+- 注意：旧启动器 bug 无法自愈，用户需手动关窗重开应用
+  pending（v1.6.1），再手动一次升 v1.6.2，之后一键重启正常。
