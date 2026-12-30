@@ -7722,8 +7722,10 @@ function renderAutoUpdateStrip(data, job) {
   const active = job && ["checking", "downloading", "verifying"].includes(job.status);
   const ready = pending || (job && job.status === "restart_required");
   const auth = data && data.auto && data.auto.auth_required;
+  const failed = !ready && data && data.last_result && !data.last_result.ok
+    && data.last_result.message;
   const key = ready ? ("ready:" + ((pending && pending.version) || job.version || ""))
-    : auth ? "auth" : active ? "active" : "";
+    : failed ? ("failed:" + (data.last_result.at || "")) : auth ? "auth" : active ? "active" : "";
   const topRestart = $("#btn-top-update-restart");
   if (topRestart) topRestart.hidden = !ready;
   if (!key || key === autoUpdateDismissed) { strip.hidden = true; return; }
@@ -7733,9 +7735,17 @@ function renderAutoUpdateStrip(data, job) {
   const wrap = $("#auto-update-progress-wrap"), bar = $("#auto-update-progress-bar");
   if (ready) {
     title.textContent = "新版已准备好，重启自动更新";
-    msg.textContent = ((pending && pending.version) || job.version || "") +
-      " 已自动下载校验完成。点本横幅右侧「立即重启更新」，或下次打开自动完成；数据与知识库保留。";
+    msg.textContent = ((data.summary && data.summary.message) ||
+      (((pending && pending.version) || job.version || "") +
+      " 已自动下载校验完成")) +
+      "。点本横幅右侧「立即重启更新」，或下次打开自动完成；数据与知识库保留。";
     if (restart) restart.hidden = false;
+    if (wrap) wrap.hidden = true;
+  } else if (failed) {
+    title.textContent = "上次更新未完成";
+    msg.textContent = data.last_result.message +
+      "。资料与知识库保留；也可完整解压新版覆盖软件文件夹（保留 data 与 knowledge）。";
+    if (restart) restart.hidden = true;
     if (wrap) wrap.hidden = true;
   } else if (auth) {
     title.textContent = "自动更新需要授权一次";
