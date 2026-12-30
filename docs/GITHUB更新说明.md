@@ -65,3 +65,7 @@ cd vendor/deer-flow && git checkout bb78b6d65010565d93c09bc05d86e3e5fdd68116
 ## v1.6.6 启动卡死紧急修复
 
 带版本号便携包覆盖保留 data/knowledge；之后自动更新。
+
+## v1.6.7 upgrade 探查硬截止
+
+探查 5 秒超时延期打开界面；一键修复真正清锁；压缩包带版本号。
