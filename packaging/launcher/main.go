@@ -59,6 +59,7 @@ var onBackendProgress func(string)
 // 停止重试/拉起后端，否则它与修复拉起的新实例抢锁抢端口，
 // 点两次修复都像没反应。
 var repairing atomic.Bool
+var intentionalBackendStop atomic.Bool
 
 func backendProgress(msg string) {
 	logLine("启动进度：%s", msg)
@@ -453,6 +454,21 @@ func probeHealth(port int) (healthStatus, bool) {
 	}
 	return h, true
 }
+
+// effectiveVersion 热升级后后端文件版本可高于壳版本：
+// 有效版本取两者较大者，壳不得拒绝自己热升级出的新版后端
+// （v1.7.1 后端 + v1.7.0 壳曾被误拒，60 秒启动失败）。
+func effectiveVersion() string {
+	if tv := treeVersion(exeRoot); semverGreater(tv, appVersion) {
+		return tv
+	}
+	return appVersion
+}
+
+func backendAcceptable(version string) bool {
+	return version != "" && !semverGreater(appVersion, version)
+}
+
 func lastLogLine() string {
 	lines := strings.Split(strings.TrimSpace(logTail(3)), "\n")
 	if len(lines) == 0 {
@@ -522,7 +538,14 @@ p{color:#9ca3af;font-size:14px;margin:0}
 <button id="repair" style="display:none;margin-top:18px;padding:10px 22px;border:0;border-radius:8px;background:#0f766e;color:white;font-size:15px" onclick="window.mlaRepair&&window.mlaRepair()">一键修复并重试</button>
 </body></html>`
 
+func htmlEscape(s string) string {
+	r := strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
+	return r.Replace(s)
+}
+
 func errorHTML(msg string) string {
+	msg += "<br><br>日志尾部（截图发支持即可）：<br><span style=\"font-size:12px;color:#9ca3af\">" +
+		strings.ReplaceAll(htmlEscape(logTail(12)), "\n", "<br>") + "</span>"
 	return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <title>智能办公室 Agent v` + appVersion + `</title><style>
 body{margin:0;height:100vh;display:flex;flex-direction:column;align-items:center;
@@ -591,11 +614,12 @@ func edgeAppFallback(bootstrapURL string) bool {
 // ---------- 主流程 ----------
 
 type backend struct {
-	cmd    *exec.Cmd
-	exited chan error
-	port   int
-	secret string
-	code   string
+	cmd     *exec.Cmd
+	exited  chan error
+	port    int
+	version string
+	secret  string
+	code    string
 }
 
 func (b *backend) bootstrapURL() string {
@@ -620,9 +644,9 @@ func startBackend(internal, pythonw, runPy string) (*backend, error) {
 
 	killResidualBackends() // v1.6.6：每次启动先清同路径残留，释放锁/端口
 	if version, isApp := probeVersion(defaultPort); isApp {
-		if version != appVersion {
-			logLine("检测到旧版服务 v%s 在 %d 运行，准备重启为 v%s",
-				version, defaultPort, appVersion)
+		if version != effectiveVersion() {
+			logLine("检测到服务 v%s 在 %d 运行，准备重启为 v%s（注入新秘密）",
+				version, defaultPort, effectiveVersion())
 		} else {
 			logLine("检测到同版本服务在 %d 运行（秘密未知），重启以注入新秘密",
 				defaultPort)
@@ -711,15 +735,21 @@ func startBackend(internal, pythonw, runPy string) (*backend, error) {
 		startedAt := time.Now()
 		lastProgress := time.Time{}
 		ready := false
+		backendVersion := ""
 		for time.Now().Before(deadline) {
 			if repairing.Load() {
 				killTree(cmd.Process.Pid)
 				return nil, fmt.Errorf("一键修复中，停止本次启动")
 			}
 			if h, isApp := probeHealth(port); isApp {
-				if h.Version != appVersion {
-					logLine("端口 %d 上服务版本 v%s 与壳 v%s 不一致", port, h.Version, appVersion)
+				if !backendAcceptable(h.Version) {
+					logLine("端口 %d 上服务版本 v%s 低于壳 v%s，拒绝旧后端", port, h.Version, appVersion)
+					lastErr = fmt.Errorf("后端版本 v%s 低于桌面程序 v%s，请完整解压新版覆盖（保留 data 与 knowledge）", h.Version, appVersion)
 					break
+				}
+				backendVersion = h.Version
+				if semverGreater(h.Version, appVersion) {
+					logLine("接受热升级新版后端 v%s（壳 v%s，窗口标题同步为后端版本）", h.Version, appVersion)
 				}
 				if h.Ready {
 					ready = true
@@ -733,7 +763,8 @@ func startBackend(internal, pythonw, runPy string) (*backend, error) {
 					lastProgress = time.Now()
 					backendProgress(fmt.Sprintf("正在启动… 已等待 %d 秒（最多 60 秒）\n阶段：%s %s\n%s", int(time.Since(startedAt).Seconds()), h.Stage, h.Detail, lastLogLine()))
 				}
-			} else if version, isApp := probeVersion(port); isApp && version == appVersion {
+			} else if version, isApp := probeVersion(port); isApp && backendAcceptable(version) {
+				backendVersion = version
 				ready = true
 				break // 兼容无 health 的旧后端
 			}
@@ -766,16 +797,51 @@ func startBackend(internal, pythonw, runPy string) (*backend, error) {
 			return nil, fmt.Errorf("启动器秘密换会话失败，后端认证异常")
 		}
 		_, created, _ := processIdentity(cmd.Process.Pid)
+		if backendVersion == "" {
+			backendVersion = effectiveVersion()
+		}
+		b.version = backendVersion
 		writePidRecord(pidRecord{Pid: cmd.Process.Pid, Exe: pythonw,
-			Created: created, Port: port, Version: appVersion})
-		logLine("后端已就绪 port=%d pid=%d version=v%s（秘密换会话成功）",
-			port, cmd.Process.Pid, appVersion)
+			Created: created, Port: port, Version: backendVersion})
+		logLine("后端已就绪 port=%d pid=%d version=v%s 壳=v%s（秘密换会话成功）",
+			port, cmd.Process.Pid, backendVersion, appVersion)
 		return b, nil
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("8765-8774 端口均被占用")
 	}
 	return nil, lastErr
+}
+
+// monitorBackend 后端崩溃自动恢复：非主动停止时自动重启并刷新界面。
+func monitorBackend(w webview2.WebView, backendPtr *atomic.Pointer[backend],
+	b *backend, internal, pythonw, runPy string) {
+	err := <-b.exited
+	if intentionalBackendStop.Load() || repairing.Load() ||
+		restartForUpdate.Load() || backendPtr.Load() != b {
+		return
+	}
+	logLine("后端意外退出：%v，自动恢复重启", err)
+	w.Dispatch(func() {
+		w.Navigate("data:text/html;charset=utf-8," + url.PathEscape(loadingHTML))
+	})
+	killResidualBackends()
+	nb, rerr := startBackend(internal, pythonw, runPy)
+	if rerr != nil {
+		logLine("后端自动恢复失败：%v", rerr)
+		w.Dispatch(func() {
+			w.Navigate("data:text/html;charset=utf-8," +
+				url.PathEscape(errorHTML("后端崩溃后自动恢复失败："+rerr.Error()+
+					"<br>资料与知识库保留，请点一键修复并重试。")))
+		})
+		return
+	}
+	backendPtr.Store(nb)
+	w.Dispatch(func() {
+		w.SetTitle(appName + " v" + nb.version)
+		w.Navigate(nb.bootstrapURL())
+	})
+	go monitorBackend(w, backendPtr, nb, internal, pythonw, runPy)
 }
 
 func main() {
@@ -891,6 +957,7 @@ func main() {
 				// TierA 热升级：窗口不关。停后端→换 Python/static
 				// 文件→重启后端→界面自动刷新；失败回滚并重启旧后端。
 				logLine("收到热升级请求，窗口不关只重启后端")
+				intentionalBackendStop.Store(true)
 				if b := backendPtr.Load(); b != nil {
 					b.stop()
 					b.cmd = nil
@@ -913,8 +980,13 @@ func main() {
 					})
 					continue
 				}
+				intentionalBackendStop.Store(false)
 				backendPtr.Store(b)
-				w.Dispatch(func() { w.Navigate(b.bootstrapURL()) })
+				w.Dispatch(func() {
+					w.SetTitle(appName + " v" + b.version)
+					w.Navigate(b.bootstrapURL())
+				})
+				go monitorBackend(w, &backendPtr, b, internal, pythonw, runPy)
 			}
 		}
 	}()
@@ -935,9 +1007,14 @@ func main() {
 		}
 		backendPtr.Store(b)
 		time.Sleep(350 * time.Millisecond)
-		w.Dispatch(func() { w.Navigate(b.bootstrapURL()) })
+		w.Dispatch(func() {
+			w.SetTitle(appName + " v" + b.version)
+			w.Navigate(b.bootstrapURL())
+		})
+		go monitorBackend(w, &backendPtr, b, internal, pythonw, runPy)
 	}()
 	w.Run()
+	intentionalBackendStop.Store(true)
 	if b := backendPtr.Load(); b != nil {
 		if restartForUpdate.Load() {
 			relaunchForUpdate(b)
