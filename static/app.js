@@ -7202,9 +7202,19 @@ async function loadKnowledge() {
     $("#kb-storage-summary").textContent = storage.summary || "";
     $("#kb-follow-software").checked = !!storage.follow_software;
   } catch (e) {
-    const retry = '<p class="empty load-error">知识库暂时加载失败：' + esc(e.message) + '<br><button class="btn btn-small" id="kb-retry-load">重新加载</button></p>';
+    const retry = '<p class="empty load-error">知识库暂时加载失败：' + esc(e.message) +
+      '<br>资料没有丢失。先点重新加载；仍不行点一键修复（修复前自动备份）。<br>' +
+      '<button class="btn btn-small" id="kb-retry-load">重新加载</button> ' +
+      '<button class="btn btn-small btn-primary" id="kb-repair">一键修复知识库</button></p>';
     $("#kb-stats").innerHTML = retry; $("#kb-docs").innerHTML = "";
     const b = $("#kb-retry-load"); if (b) b.addEventListener("click", loadKnowledge);
+    const rb = $("#kb-repair"); if (rb) rb.addEventListener("click", async () => {
+      rb.disabled = true; rb.textContent = "修复中…";
+      try { const r = await api("POST", "/api/knowledge/repair", {});
+        toast(r.message); loadKnowledge();
+      } catch (err) { toast(err.message); rb.disabled = false;
+        rb.textContent = "一键修复知识库"; }
+    });
   }
 }
 async function kbSearch() {
