@@ -72,6 +72,11 @@ class AutoUpdateTest(unittest.TestCase):
         for needle in ("update-auto","新版已准备好，重启自动更新","立即重启更新","只读 Token","免 Token","btn-check-update"):
             self.assertIn(needle,html)
         self.assertIn("/api/update/restart",js); self.assertIn("auto_update",js)
+        # v1.5.8：横幅内按钮+顶部同步按钮，设置区不重复提示
+        for needle in ("btn-top-update-restart","auto-update-actions","btn-auto-update-later"):
+            self.assertIn(needle,html)
+        self.assertIn("btn-top-update-restart",js)
+        self.assertNotIn("点顶部「立即重启更新」",js)
         self.assertIn("start_auto_updater",server)
         launcher=(root/"packaging"/"launcher"/"main.go").read_text(encoding="utf-8")
         self.assertIn("update-restart-request.json",launcher)
