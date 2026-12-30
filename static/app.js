@@ -2773,6 +2773,7 @@ function showTaskDetail(tid) {
         ${t.review_comment ? `<dt>${t.status === "rejected" ? "打回理由" : "审查意见"}</dt>
           <dd class="${t.status === "rejected" ? "warn-text" : ""}">${esc(fmtValue(t.review_comment))}</dd>` : ""}
         ${t.error ? `<dt>错误</dt><dd class="warn-text">${esc(fmtValue(t.error))}</dd>` : ""}
+        ${t.model_dispatch ? `<dt>实际模型（自动调配）</dt><dd>${esc(t.model_dispatch.category_label || "任务")} → 「${esc(t.model_dispatch.entry_name || "")}」模型 <span class="mono">${esc(t.model_dispatch.model || "")}</span>${t.model_dispatch.locked ? "（手动锁定）" : ""}${t.model_dispatch.switches && t.model_dispatch.switches.length ? `，中途切换 ${t.model_dispatch.switches.length} 次（${t.model_dispatch.switches.map(x => esc(x.from) + " " + esc(x.model || "") + "：" + esc(x.reason)).join("；")}）` : ""}<br>调配理由：${esc(t.model_dispatch.reason || "")}</dd>` : ""}
       </dl>
       ${taskProgressHtml(t)}
       ${taskEventsHtml(t)}
@@ -6153,6 +6154,14 @@ async function loadModelPool() {
     return;
   }
   renderModelPool();
+  // 已填 Key 但还没拉过模型列表的条目（如旧版已填 AMD）自动补拉一次
+  for (const e of (poolData.entries || [])) {
+    if (e.has_api_key && !e.models_fetched_at && !e.models_error
+        && !poolAutoRefreshTried.has(e.id)) {
+      poolAutoRefreshTried.add(e.id);
+      await refreshPoolModels(e.id, null);
+    }
+  }
 }
 function renderModelPool() {
   const d = poolData; if (!d) return;
@@ -6187,25 +6196,57 @@ function renderModelPool() {
     </details>`).join("");
   const entries = d.entries || [];
   document.getElementById("model-pool-entries").innerHTML = entries.length
-    ? `<table class="table"><thead><tr><th>顺序</th><th>名称</th><th>类型</th>
-       <th>模型</th><th>Key</th><th>今日用量（估算）</th><th>敏感</th><th></th></tr></thead>
-       <tbody>${entries.map(e => `<tr>
-        <td>${e.priority}</td><td>${esc(e.name)}${e.enabled ? "" : "（停用）"}${e.allow_local ? ' <span class="tag tag-info">本地/内网</span>' : ""}</td>
-        <td>${e.kind === "main" ? "主力" : e.kind === "free" ? "免费" : "备用"}</td>
-        <td class="mono">${esc(e.model)}</td><td>${esc(e.api_key_masked || "未填")}</td>
-        <td>${e.usage_today.requests} 次 / ${e.usage_today.tokens} token${e.remaining_requests_est != null ? `，剩约 ${e.remaining_requests_est} 次` : ""}${e.last_error ? `<br><span class="warn-text">${esc(e.last_error)}</span>` : ""}</td>
-        <td>${e.allow_sensitive ? "可" : "否"}</td>
-        <td><button type="button" class="btn" data-pool-edit="${esc(e.id)}">编辑</button>
-            <button type="button" class="btn" data-pool-del="${esc(e.id)}">删除</button></td>
-       </tr>`).join("")}</tbody></table>`
-    : '<p class="empty">暂无条目：先按上面清单注册一家免费的，或直接填主力 API。</p>';
+    ? entries.map(e => {
+      const models = e.available_models || [];
+      const lockOptions = ['<option value="">自动调配（不锁定）</option>']
+        .concat(models.map(m =>
+          `<option value="${esc(m.id)}"${e.locked_model === m.id ? " selected" : ""}>锁定：${esc(m.id)}</option>`));
+      if (e.locked_model && !models.some(m => m.id === e.locked_model)) {
+        lockOptions.push(`<option value="${esc(e.locked_model)}" selected>锁定：${esc(e.locked_model)}（不在已拉取列表）</option>`);
+      }
+      return `<div class="pool-entry-card">
+        <div class="pool-entry-head">
+          <strong>${esc(e.name)}</strong>${e.enabled ? "" : '<span class="tag tag-gray">停用</span>'}
+          <span class="tag ${e.kind === "main" ? "tag-ok" : "tag-info"}">${e.kind === "main" ? "主力" : e.kind === "free" ? "免费" : "备用"}</span>
+          <span class="tag tag-gray">优先级 ${e.priority}</span>
+          ${e.allow_local ? '<span class="tag tag-info">本地/内网</span>' : ""}
+          ${e.locked_model ? `<span class="tag tag-warn">已锁定 ${esc(e.locked_model)}</span>` : '<span class="tag tag-ok">自动调配</span>'}
+          <span class="tag ${e.models_count ? "tag-ok" : "tag-gray"}">可用模型 ${e.models_count || 0} 个</span>
+        </div>
+        <p class="pool-entry-meta">配置模型 <span class="mono">${esc(e.model)}</span> · Key ${esc(e.api_key_masked || "未填")}
+          · 今日 ${e.usage_today.requests} 次 / ${e.usage_today.tokens} token${e.remaining_requests_est != null ? `，剩约 ${e.remaining_requests_est} 次` : ""}
+          · 敏感任务${e.allow_sensitive ? "可跑（主力）" : "不跑"}
+          ${e.models_fetched_at ? `· 模型列表拉取于 ${esc(e.models_fetched_at)}` : "· 尚未拉取模型列表（填 Key 后自动拉取，或点刷新）"}
+          ${e.last_error ? `<br><span class="warn-text">${esc(e.last_error)}</span>` : ""}
+          ${e.models_error ? `<br><span class="warn-text">模型列表：${esc(e.models_error)}</span>` : ""}</p>
+        ${models.length ? `<details><summary>可用模型列表（${models.length} 个，自动调配从中选）</summary>
+          <div class="pool-model-chips">${models.map(m =>
+            `<span class="pool-model-chip${e.locked_model === m.id ? " is-locked" : ""}">${esc(m.id)}</span>`).join("")}</div></details>` : ""}
+        <div class="pool-entry-actions">
+          <button type="button" class="btn btn-small" data-pool-refresh="${esc(e.id)}">刷新可用模型</button>
+          <label>锁定模型 <select data-pool-lock="${esc(e.id)}">${lockOptions.join("")}</select></label>
+          <button type="button" class="btn btn-small" data-pool-edit="${esc(e.id)}">编辑</button>
+          <button type="button" class="btn btn-small" data-pool-del="${esc(e.id)}">删除</button>
+        </div>
+      </div>`;
+    }).join("")
+    : '<p class="empty">暂无条目：先按上面清单注册一家免费的，或直接填主力 API。填 Key 保存后会自动拉取可用模型并开启自动调配。</p>';
+  const autoEl = document.getElementById("pool-auto-dispatch");
+  if (autoEl) autoEl.checked = !(d.settings && d.settings.auto_dispatch === false);
+  const lastBox = document.getElementById("model-pool-last-dispatch");
+  if (lastBox) {
+    const ld = d.last_dispatch;
+    lastBox.innerHTML = ld
+      ? `最近一次调配（${esc(ld.at || "")}）：<strong>${esc(ld.category_label || "任务")} → 「${esc(ld.entry_name || "")}」模型 <span class="mono">${esc(ld.model || "")}</span></strong>${ld.locked ? "（手动锁定）" : ""}${ld.switches && ld.switches.length ? `，中途切换 ${ld.switches.length} 次` : ""}<br>调配理由：${esc(ld.reason || "")}`
+      : "最近一次调配：暂无记录（跑一次任务或点下方「测试路由」后这里显示实际模型与理由）";
+  }
   document.getElementById("pool-allow-free-business").checked =
     !!(d.settings && d.settings.allow_free_business);
   const aft = document.getElementById("pool-allow-free-tasks");
   if (aft) aft.checked = !!(d.settings && d.settings.allow_free_tasks);
   const ev = d.events || [];
   document.getElementById("model-pool-events").innerHTML = ev.length
-    ? ev.map(e => `<p class="muted small-note">${esc(e.at)} · ${esc(e.entry)} · ${e.event === "used" ? "调用成功" : "自动切换"}：${esc(e.detail)}</p>`).join("")
+    ? ev.map(e => `<p class="muted small-note">${esc(e.at)} · ${esc(e.entry)} · ${e.event === "used" ? "调用成功" : e.event === "models" ? "模型列表/锁定" : e.event === "failed" ? "失败" : "自动切换"}：${esc(e.detail)}</p>`).join("")
     : '<p class="empty">暂无记录</p>';
   document.querySelectorAll("[data-pool-prefill]").forEach(btn =>
     btn.addEventListener("click", () => {
@@ -6260,6 +6301,46 @@ function renderModelPool() {
       poolData = await api("DELETE", "/api/model-pool/entries/" + btn.dataset.poolDel);
       renderModelPool();
     }));
+  document.querySelectorAll("[data-pool-refresh]").forEach(btn =>
+    btn.addEventListener("click", () => refreshPoolModels(btn.dataset.poolRefresh, btn)));
+  document.querySelectorAll("[data-pool-lock]").forEach(sel =>
+    sel.addEventListener("change", async () => {
+      try {
+        poolData = await api("POST",
+          "/api/model-pool/entries/" + sel.dataset.poolLock + "/lock",
+          { locked_model: sel.value });
+        renderModelPool();
+        document.getElementById("pool-test-result").innerHTML =
+          sel.value
+            ? `<p class="ok-text">已锁定模型 ${esc(sel.value)}：自动调配不再更换它，失败时仍会切换备用并在日志说明。</p>`
+            : '<p class="ok-text">已解锁，恢复自动调配。</p>';
+      } catch (e) {
+        document.getElementById("pool-test-result").innerHTML =
+          `<p class="warn-text">锁定失败：${esc(e.message || e)}</p>`;
+        loadModelPool();
+      }
+    }));
+}
+const poolAutoRefreshTried = new Set();
+async function refreshPoolModels(entryId, btn) {
+  const box = document.getElementById("pool-test-result");
+  if (btn) { btn.disabled = true; btn.textContent = "正在拉取可用模型…"; }
+  try {
+    poolData = await api("POST",
+      "/api/model-pool/entries/" + entryId + "/refresh-models", {},
+      { timeoutMs: 60000 });
+    renderModelPool();
+    if (box) box.innerHTML =
+      `<p class="ok-text">已拉取可用模型 ${poolData.fetched_models_count} 个，自动调配会按任务类型从中选（简单便宜快、复杂强模型）。</p>`;
+    return true;
+  } catch (e) {
+    if (box) box.innerHTML =
+      `<p class="warn-text">拉取可用模型失败：${esc(e.message || e)}（不编造列表；自动调配暂用配置模型）</p>`;
+    await loadModelPool();
+    return false;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "刷新可用模型"; }
+  }
 }
 document.addEventListener("DOMContentLoaded", () => {
   const form = document.getElementById("form-pool-entry");
@@ -6267,6 +6348,8 @@ document.addEventListener("DOMContentLoaded", () => {
   form.addEventListener("submit", async (ev) => {
     ev.preventDefault();
     const f = form.elements;
+    const prevIds = new Set((poolData && poolData.entries || []).map(e => e.id));
+    const editingId = f.id.value;
     try {
       poolData = await api("POST", "/api/model-pool/entries", {
         id: f.id.value, provider_key: f.provider_key.value,
@@ -6281,8 +6364,14 @@ document.addEventListener("DOMContentLoaded", () => {
       f.api_key.value = "";
       renderModelPool();
       document.getElementById("pool-test-result").innerHTML =
-        '<p class="ok-text">已保存到模型池。点「测试路由」真实调用一次验证。</p>' +
+        '<p class="ok-text">已保存到模型池，正在自动拉取该服务商可用模型…</p>' +
         fakeIpNoteHtml(poolData);
+      const saved = (poolData.entries || []).find(e => e.id === editingId)
+        || (poolData.entries || []).find(e => !prevIds.has(e.id));
+      if (saved && saved.has_api_key) {
+        poolAutoRefreshTried.add(saved.id);
+        await refreshPoolModels(saved.id, null);
+      }
     } catch (e) {
       document.getElementById("pool-test-result").innerHTML =
         `<p class="warn-text">保存失败：${esc(e.message || e)}</p>`;
@@ -6309,10 +6398,12 @@ document.addEventListener("DOMContentLoaded", () => {
     tick();
     const timer = setInterval(tick, 1000);
     try {
-      const r = await api("POST", "/api/model-pool/test", { sensitive },
+      const catEl = document.getElementById("pool-test-category");
+      const r = await api("POST", "/api/model-pool/test",
+        { sensitive, category: catEl ? catEl.value : "" },
         { timeoutMs: 90000 });
       const sec = Math.max(1, Math.round((Date.now() - started) / 1000));
-      box.innerHTML = `<p class="ok-text">路由成功（用时约 ${sec} 秒）：本次使用「${esc(r.entry_name)}」` +
+      box.innerHTML = `<p class="ok-text">路由成功（用时约 ${sec} 秒）：${esc(r.category_label || "")} 本次使用「${esc(r.entry_name)}」模型 ${esc(r.model || "")}${r.locked ? "（手动锁定）" : ""}<br>调配理由：${esc(r.dispatch_reason || "")}<br>` +
         `${r.switches && r.switches.length ? `，中途切换 ${r.switches.length} 次（${r.switches.map(s => esc(s.from) + "：" + esc(s.reason)).join("；")}）` : "，未切换"}` +
         `，回复：${esc(r.reply)}</p>` + fakeIpNoteHtml(r);
     } catch (e) {
@@ -6330,6 +6421,12 @@ document.addEventListener("DOMContentLoaded", () => {
   document.getElementById("pool-allow-free-business").addEventListener("change", async (ev) => {
     poolData = await api("POST", "/api/model-pool/settings",
       { allow_free_business: ev.target.checked });
+    renderModelPool();
+  });
+  const autoDispatchEl = document.getElementById("pool-auto-dispatch");
+  if (autoDispatchEl) autoDispatchEl.addEventListener("change", async (ev) => {
+    poolData = await api("POST", "/api/model-pool/settings",
+      { auto_dispatch: ev.target.checked });
     renderModelPool();
   });
   const aftEl = document.getElementById("pool-allow-free-tasks");
@@ -6937,6 +7034,11 @@ function kbRenderScan(scan) {
     " · 新增 " + (scan.added || 0) + " · 更新 " + (scan.updated || 0) +
     " · 未变跳过 " + (scan.skipped || 0) + " · 重复跳过 " + (scan.skipped_duplicate || 0) +
     " · 失败 " + (scan.failed || 0) +
+    (scan.smart_excluded_dirs ? " · 智能排除目录 " + scan.smart_excluded_dirs : "") +
+    (scan.pending_ocr ? " · 图片待 OCR " + scan.pending_ocr : "") +
+    (scan.phase_label ? "<br>阶段：" + esc(scan.phase_label) +
+      "（文档 " + (scan.documents_done || 0) + "/" + (scan.documents_total || 0) +
+      "，图片 " + (scan.images_done || 0) + "/" + (scan.images_total || 0) + "）" : "") +
     "<br>已用时 " + kbFmtSecs(scan.elapsed_seconds) +
     " · 预计剩余 " + kbFmtSecs(scan.eta_seconds) +
     (scan.current ? "<br>当前文件：" + esc(scan.current) : "") +
@@ -7001,6 +7103,14 @@ async function loadKnowledge() {
         toast(r.message); kbPollScan(); loadKnowledge();
       } catch (err) { e.target.checked = !e.target.checked; toast(err.message); }
     });
+    $("#kb-smart-exclude").addEventListener("change", async (e) => {
+      try {
+        const r = await api("POST", "/api/knowledge/absorb-mode",
+          { smart_exclude: e.target.checked });
+        toast(e.target.checked ? "智能排除已开：SDK/缓存/依赖整目录跳过"
+                               : "智能排除已关：下次吸收包含 SDK 等目录");
+      } catch (err) { e.target.checked = !e.target.checked; toast(err.message); }
+    });
     $("#kb-source-preview").addEventListener("click", async () => {
       try {
         const r = await api("POST", "/api/knowledge/sources/preview", {
@@ -7019,9 +7129,12 @@ async function loadKnowledge() {
       kbMigrate(e.target.checked ? "portable" : "appdata"));
   }
   try {
-    const [data, sources, storage] = await Promise.all([
+    const settled = await Promise.allSettled([
       api("GET", "/api/knowledge"), api("GET", "/api/knowledge/sources"),
       api("GET", "/api/knowledge/storage")]);
+    const value = (i, fallback) => settled[i].status === "fulfilled" ? settled[i].value : fallback;
+    const data = value(0, null), sources = value(1, {sources:[], absorb:{}, scan:null}), storage = value(2, {});
+    if (!data) throw (settled[0].reason || new Error("知识库暂时无法读取"));
     const st = data.stats || {};
     $("#kb-stats").innerHTML = '<div class="kb-stat-row">' +
       [["资料", st.docs || 0], ["知识段", st.chunks || 0],
@@ -7033,6 +7146,7 @@ async function loadKnowledge() {
       ((data.absorb && data.absorb.ocr_hint) ? '<p class="warn-text">' + esc(data.absorb.ocr_hint) + "</p>" : "");
     const absorb = sources.absorb || data.absorb || {};
     $("#kb-absorb-auto").checked = !!absorb.auto;
+    $("#kb-smart-exclude").checked = absorb.smart_exclude !== false;
     $("#kb-absorb-mode-note").textContent = absorb.auto
       ? "当前：自动（你手动打开的，定时增量搜集）" : "当前：手动（默认，不会自动搜集）";
     kbRenderScan(sources.scan || data.scan);
@@ -7088,7 +7202,9 @@ async function loadKnowledge() {
     $("#kb-storage-summary").textContent = storage.summary || "";
     $("#kb-follow-software").checked = !!storage.follow_software;
   } catch (e) {
-    $("#kb-docs").innerHTML = '<p class="empty">知识库加载失败：' + esc(e.message) + "</p>";
+    const retry = '<p class="empty load-error">知识库暂时加载失败：' + esc(e.message) + '<br><button class="btn btn-small" id="kb-retry-load">重新加载</button></p>';
+    $("#kb-stats").innerHTML = retry; $("#kb-docs").innerHTML = "";
+    const b = $("#kb-retry-load"); if (b) b.addEventListener("click", loadKnowledge);
   }
 }
 async function kbSearch() {
