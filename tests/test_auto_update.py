@@ -41,10 +41,16 @@ class AutoUpdateTest(unittest.TestCase):
         soft2=self.root/"soft3"; soft2.mkdir()
         self.assertEqual(updater.auto_check_once(self.data,opener=self.opener,root=soft2,now=1100)["skipped"],"throttled")
     def test_private_repo_auth_required_state(self):
+        updater.save_config(self.data,{"repo":"someone/private-repo"})
         def deny(req,timeout=30): raise urllib.error.HTTPError(req.full_url,404,"nf",{},None)
         r=updater.auto_check_once(self.data,opener=deny,root=self.root,force=True)
         self.assertTrue(r["auth_required"])
         self.assertTrue(updater.status(self.data)["auto"]["auth_required"])
+    def test_default_public_repo_never_auth_required(self):
+        def deny(req,timeout=30): raise urllib.error.HTTPError(req.full_url,404,"nf",{},None)
+        r=updater.auto_check_once(self.data,opener=deny,root=self.root,force=True)
+        self.assertFalse(r["auth_required"])
+        self.assertFalse(updater.status(self.data)["auto"]["auth_required"])
     def test_restart_request_and_apply_preserves(self):
         soft=self.root/"soft4"; (soft/"data").mkdir(parents=True); (soft/"knowledge").mkdir(); (soft/"_internal").mkdir()
         (soft/"data"/"keep.txt").write_text("数据"); (soft/"knowledge"/"keep.txt").write_text("知识")
