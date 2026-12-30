@@ -341,7 +341,9 @@ class App:
         self._bootstrap_expires = time.time() + 600
         self._session_lock = threading.Lock()
         try:
-            knowledge_mod.scan_all_async(self.store.root)
+            resumed = knowledge_mod.resume_incomplete_scan(self.store.root)
+            if not resumed.get("started"):
+                knowledge_mod.scan_all_async(self.store.root)
         except Exception:  # noqa: BLE001 知识库后台吸收失败不阻断启动
             pass
         try:
@@ -758,8 +760,13 @@ class App:
         pool_settings = model_pool_mod.public_pool(
             store.root)["settings"]
         pool_sensitive = not pool_settings.get("allow_free_tasks")
+        # v1.5.7 自动调配：按任务标题/目标/交付物分类选模型
+        pool_task_text = " ".join(str(task.get(k) or "") for k in
+                                  ("title", "goal", "deliverable",
+                                   "acceptance"))
         pool_candidates = model_pool_mod.candidates(
-            store.root, sensitive=pool_sensitive)
+            store.root, sensitive=pool_sensitive,
+            task_text=pool_task_text)
         if pool_candidates:
             # 模型池有可用条目（任务默认敏感只走主力；用户打开
             # allow_free_tasks 后免费优先），不再要求本线模型验证
@@ -891,6 +898,18 @@ class App:
             attempts = pool_candidates or [None]
             result = None
             last_exc = None
+            dispatch_switches = []
+            if pool_candidates:
+                first = pool_candidates[0]
+                tasks_mod.record_model_dispatch(store, line_id, task_id, {
+                    "status": "planned", "entry_name": first["name"],
+                    "kind": first["kind"], "model": first["model"],
+                    "category": first["category"],
+                    "category_label": first["category_label"],
+                    "reason": first["reason"],
+                    "locked": first["locked"],
+                    "auto_dispatch": first["auto_dispatch"],
+                    "sensitive": pool_sensitive, "switches": []})
             for idx, entry in enumerate(attempts):
                 cfg = dict(line_config)
                 kwargs = {}
@@ -914,9 +933,30 @@ class App:
                         model_pool_mod.record_external(
                             store.root, entry["id"], "used",
                             f"任务执行成功（{task['title'][:40]}）",
-                            tokens=int(usage.get("total_tokens") or 0))
+                            tokens=int(usage.get("total_tokens") or 0),
+                            model=entry["model"], reason=entry["reason"],
+                            category=entry["category"],
+                            category_label=entry["category_label"],
+                            purpose=task["title"][:80],
+                            switches=dispatch_switches,
+                            sensitive=pool_sensitive,
+                            locked=entry["locked"],
+                            auto_dispatch=entry["auto_dispatch"])
+                        dispatch_info = {
+                            "status": "used", "entry_name": entry["name"],
+                            "kind": entry["kind"], "model": entry["model"],
+                            "category": entry["category"],
+                            "category_label": entry["category_label"],
+                            "reason": entry["reason"],
+                            "locked": entry["locked"],
+                            "auto_dispatch": entry["auto_dispatch"],
+                            "sensitive": pool_sensitive,
+                            "switches": dispatch_switches}
+                        tasks_mod.record_model_dispatch(
+                            store, line_id, task_id, dispatch_info)
                         if isinstance(result, dict):
                             result["pool_entry"] = entry["name"]
+                            result["model_dispatch"] = dispatch_info
                     last_exc = None
                     break
                 except Exception as exc:  # noqa: BLE001
@@ -928,14 +968,24 @@ class App:
                         "balance", "too many requests", "overloaded",
                         "503", "502", "timeout", "timed out"))
                     if entry and switchable and idx < len(attempts) - 1:
+                        nxt = attempts[idx + 1]
+                        locked_note = ("（已锁定模型失败，按规则切换备用"
+                                       "并说明）" if entry.get("locked")
+                                       else "")
+                        dispatch_switches.append({
+                            "from": entry["name"], "model": entry["model"],
+                            "reason": f"{str(exc)[:120]}{locked_note}"})
                         model_pool_mod.record_external(
                             store.root, entry["id"], "switch",
-                            f"任务执行失败自动切换：{str(exc)[:120]}")
+                            f"任务执行失败自动切换{locked_note}："
+                            f"{str(exc)[:120]}",
+                            model=entry["model"])
                         guardrails.log_event(
                             store, line_id, "model_pool_switch",
                             input_summary=task["title"],
-                            detail=f"{entry['name']} 失败，切换到 "
-                                   f"{attempts[idx + 1]['name']}")
+                            detail=f"{entry['name']} 模型 {entry['model']} "
+                                   f"失败{locked_note}，切换到 "
+                                   f"{nxt['name']} 模型 {nxt['model']}")
                         continue
                     raise
             if last_exc is not None:
@@ -1220,7 +1270,8 @@ class App:
             return None
         sensitive = not pool["settings"].get("allow_free_business")
         chosen = model_pool_mod.select_entry(self.store.root,
-                                             sensitive=sensitive)
+                                             sensitive=sensitive,
+                                             purpose=purpose)
         if not chosen:
             return None
         root = self.store.root
@@ -1228,6 +1279,7 @@ class App:
         def caller(messages):
             result = model_pool_mod.call_chat(
                 root, messages, sensitive=sensitive, purpose=purpose,
+                task_text=purpose,
                 transport=integrations_mod.chat_transport(root))
             caller.used = result
             return result["content"]
@@ -1237,15 +1289,24 @@ class App:
 
     def model_pool_test(self, body):
         sensitive = bool((body or {}).get("sensitive"))
+        category = (body or {}).get("category") or None
         result = model_pool_mod.call_chat(
             self.store.root,
             [{"role": "user", "content": "只回复两个字：就绪"}],
             sensitive=sensitive, purpose="模型池连通性测试",
+            task_text=str((body or {}).get("task_text") or ""),
+            category=category,
             transport=integrations_mod.chat_transport(self.store.root))
         return {"ok": True, "entry_name": result["entry_name"],
-                "kind": result["kind"], "switches": result["switches"],
+                "kind": result["kind"], "model": result["model"],
+                "category": result["category"],
+                "category_label": result["category_label"],
+                "dispatch_reason": result["dispatch_reason"],
+                "locked": result["locked"],
+                "switches": result["switches"],
                 "reply": result["content"][:50],
-                "note": "真实调用成功；切换记录见下方日志"}
+                "note": "真实调用成功；实际模型与调配理由见上，"
+                        "切换记录见下方日志"}
 
     def dashboard(self):
         store = self.store
@@ -2165,6 +2226,15 @@ def make_handler(app):
                 return 200, model_pool_mod.delete_entry(store.root, seg[3])
             if seg == ["api", "model-pool", "test"] and method == "POST":
                 return 200, app.model_pool_test(body or {})
+            if len(seg) == 5 and seg[:3] == ["api", "model-pool",
+                                             "entries"] \
+                    and seg[4] == "refresh-models" and method == "POST":
+                return 200, model_pool_mod.fetch_models(store.root, seg[3])
+            if len(seg) == 5 and seg[:3] == ["api", "model-pool",
+                                             "entries"] \
+                    and seg[4] == "lock" and method == "POST":
+                return 200, model_pool_mod.set_locked_model(
+                    store.root, seg[3], (body or {}).get("locked_model"))
             if seg == ["api", "notifications"] and method == "GET":
                 return 200, app.notifications()
             if seg == ["api", "search"] and method == "GET":
@@ -2424,6 +2494,9 @@ def make_handler(app):
                     and method == "POST":
                 return 200, knowledge_mod.scan_all_async(
                     store.root, force=True)
+            if seg == ["api", "knowledge", "ocr-pending"] \
+                    and method == "POST":
+                return 200, knowledge_mod.process_pending_ocr(store.root)
             if len(seg) == 5 and seg[:3] == ["api", "knowledge", "sources"] \
                     and seg[4] == "scan" and method == "POST":
                 if (body or {}).get("async"):
