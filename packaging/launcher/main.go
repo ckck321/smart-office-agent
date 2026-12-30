@@ -320,21 +320,48 @@ func findAppWindow() uintptr {
 }
 
 // singleInstance 返回 false 表示已有实例在运行（并尝试聚焦其窗口）。
+// v1.6.0：更新重启时旧实例可能还没完全退出，等待最多 15 秒再判定，
+// 避免新进程因单实例直接退出、更新永远不执行。
 func singleInstance() bool {
 	name, _ := syscall.UTF16PtrFromString("MultiLineAgentDesktopShell")
-	createMutexW.Call(0, 1, uintptr(unsafe.Pointer(name)))
-	errCode, _, _ := getLastError.Call()
-	if errCode == 183 { // ERROR_ALREADY_EXISTS
-		if hwnd := findAppWindow(); hwnd != 0 {
-			showWindow.Call(hwnd, 9) // SW_RESTORE
-			setForeground.Call(hwnd)
-		} else {
-			msgBox("智能办公室 Agent 已在运行。\n"+
-				"升级时请先关闭旧版窗口，再打开新版。", 0x40)
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		createMutexW.Call(0, 1, uintptr(unsafe.Pointer(name)))
+		errCode, _, _ := getLastError.Call()
+		if errCode != 183 { // 非 ERROR_ALREADY_EXISTS
+			return true
 		}
-		return false
+		if time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(500 * time.Millisecond)
 	}
-	return true
+	if hwnd := findAppWindow(); hwnd != 0 {
+		showWindow.Call(hwnd, 9) // SW_RESTORE
+		setForeground.Call(hwnd)
+	} else {
+		msgBox("智能办公室 Agent 已在运行。\n"+
+			"升级时请先关闭旧版窗口，再打开新版。", 0x40)
+	}
+	return false
+}
+
+// stopBackendForUpdate 更新替换前停旧后端：身份可确认才停；
+// 仍有本软件服务在跑且停不掉时返回错误，更新延期绝不硬搬文件。
+func stopBackendForUpdate() error {
+	if _, isApp := probeVersion(defaultPort); !isApp {
+		return nil
+	}
+	if !stopRecorded() {
+		return fmt.Errorf("旧版服务仍在运行且进程身份不可确认，更新延期：请关闭旧版窗口后重新打开")
+	}
+	for i := 0; i < 40; i++ {
+		if _, isApp := probeVersion(defaultPort); !isApp {
+			return nil
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	return fmt.Errorf("旧版服务未及时退出，更新延期：请关闭旧版窗口后重新打开")
 }
 
 func baseURL(port int) string {
@@ -624,17 +651,23 @@ func main() {
 	if exe, err := os.Executable(); err == nil {
 		exeRoot = filepath.Dir(exe)
 	}
-	if applyPendingUpdate() {
-		return // 已更新并启动新版，旧进程退出
-	}
 	for _, arg := range os.Args[1:] {
 		if arg == "--stop" || arg == "-stop" {
 			stop()
 			return
 		}
 	}
+	// v1.6.0：先拿单实例锁（等待旧实例退出）再自愈/更新，
+	// 旧窗口还开着时绝不替换程序文件。
 	if !singleInstance() {
 		return
+	}
+	prepareForUpdate = stopBackendForUpdate
+	if recoverInterruptedUpdate() {
+		return // 已恢复完整程序并拉起，当前进程退出
+	}
+	if applyPendingUpdate() {
+		return // 已更新并启动新版，旧进程退出
 	}
 	initJob()
 
@@ -650,7 +683,7 @@ func main() {
 	for _, p := range []string{pythonw, runPy} {
 		if _, err := os.Stat(p); err != nil {
 			msgBox("启动失败：软件文件不完整，缺少\n"+p+
-				"\n\n请确认已完整解压压缩包，不要在压缩包里直接双击。", 0x10)
+				"\n\n请完整解压新版压缩包，覆盖到当前软件文件夹（保留 data 与 knowledge，不要删除），不要在压缩包里直接双击。", 0x10)
 			return
 		}
 	}
