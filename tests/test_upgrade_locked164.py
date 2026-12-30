@@ -54,6 +54,6 @@ class UpgradeLocked164(unittest.TestCase):
         self.assertIn("killResidualBackends", s)
         self.assertIn('"_internal", "runtime", "pythonw.exe"', s)
         store=(ROOT/"app/store.py").read_text(encoding="utf-8")
-        self.assertIn("busy_timeout=30000", store)
+        self.assertIn("busy_timeout=5000", store)
         self.assertIn("_wait_db_writable", store)
 if __name__=="__main__": unittest.main()
