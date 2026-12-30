@@ -20,6 +20,7 @@ import os
 import shutil
 import sqlite3
 import sys
+import time
 import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -536,8 +537,53 @@ class Store:
         finally:
             conn.close()
 
+    @staticmethod
+    def _is_db_locked(error):
+        return "locked" in str(error).lower() or "busy" in str(error).lower()
+
+    def _wait_db_writable(self, paths, attempts=None, delay=None):
+        if attempts is None:
+            attempts = int(os.environ.get(
+                "MLA_UPGRADE_LOCK_ATTEMPTS", "6"))
+        if delay is None:
+            delay = float(os.environ.get("MLA_UPGRADE_LOCK_DELAY", "2"))
+        """迁移前探写锁：残留旧后端吸收写库时等待其释放（busy_timeout
+        每轮 5 秒 + 间隔重试，总计约 40 秒），避免一上来就迁移失败
+        中止启动。返回仍被锁的路径列表（空=可写）。"""
+        locked = []
+        for path in paths:
+            if not Path(path).is_file() or Path(path).stat().st_size == 0:
+                continue
+            for attempt in range(attempts):
+                try:
+                    conn = sqlite3.connect(str(path), timeout=1 if attempts <= 2 else 5)
+                    try:
+                        conn.execute("PRAGMA busy_timeout=%d" % (1000 if attempts <= 2 else 5000))
+                        try:
+                            conn.execute("PRAGMA journal_mode=WAL")
+                        except sqlite3.Error:
+                            pass
+                        conn.execute("BEGIN IMMEDIATE")
+                        conn.execute("ROLLBACK")
+                    finally:
+                        conn.close()
+                    break
+                except sqlite3.OperationalError as e:
+                    if not self._is_db_locked(e):
+                        break
+                    if attempt == attempts - 1:
+                        locked.append(str(path))
+                    else:
+                        time.sleep(delay)
+        return locked
+
     def _run_upgrade(self):
-        """启动升级保障：识别旧版→整批备份→增量迁移→校验/回滚。"""
+        """启动升级保障：识别旧版→整批备份→增量迁移→校验/回滚。
+
+        v1.6.4：数据库被残留旧进程锁住时先等待重试；结构已是最新
+        时迁移可延期（不中止启动，界面白话提示，关掉残留进程后
+        重开自动完成）；结构确需迁移时白话报错指引结束 pythonw
+        或一键修复，绝不只抛 database is locked。"""
         state_before = upgrade_mod.read_upgrade_state(self.root)
         previous_version = self._previous_app_version(state_before)
         global_info = upgrade_mod.inspect_db(self.global_db, "lines")
@@ -603,6 +649,47 @@ class Store:
                     if detail:
                         step["detail"] = detail
 
+        # 迁移前探锁：等残留旧后端（吸收/任务写库）释放
+        locked_paths = self._wait_db_writable(
+            [self.global_db] + [p for p, _i in line_infos] + [kb_db])
+        if locked_paths and not schema_old:
+            # 结构已最新，仅版本记录/索引衔接待补：延期不中止启动
+            for step in steps:
+                if step["status"] == "pending":
+                    step["status"] = "deferred"
+                    step["detail"] = "数据库被占用，已延期"
+            return {
+                "current_version": VERSION, "version_label": VERSION_LABEL,
+                "from_version": previous_version,
+                "from_version_label": (f"v{previous_version}"
+                                       if previous_version else "旧版本（未记录）"),
+                "to_version": VERSION, "fresh_install": not existing,
+                "migrated_this_start": False, "show_progress": True,
+                "deferred": True, "locked_paths": locked_paths,
+                "percent": 50, "steps": steps, "backup_path": "",
+                "retained_backups": [], "storage_mode": self.storage_mode,
+                "data_dir": str(self.root),
+                "knowledge_dir": str(self.knowledge_root),
+                "adoption": self.adoption_status,
+                "knowledge": {"docs": counts_before["knowledge_docs"],
+                              "chunks": counts_before["knowledge_chunks"],
+                              "index_action": "索引沿用，迁移延期，未重新吸收",
+                              "reabsorbed": False},
+                "counts_before": counts_before,
+                "counts_after": counts_before, "reabsorbed": False,
+                "message": ("数据库正被上次未退出的进程占用，升级记录"
+                            "已延期，本次先正常打开，数据没有丢失。"
+                            "请关闭软件后在任务管理器结束残留的 "
+                            "pythonw.exe，再重新打开即可自动完成；"
+                            "或运行 _internal 里的一键修复。"),
+                "completed_at": _now(),
+            }
+        if locked_paths and schema_old:
+            raise RuntimeError(
+                "数据库正被上次未退出的进程占用，结构迁移无法进行。"
+                "请在任务管理器结束残留的 pythonw.exe（本软件的旧"
+                "后端），或运行 _internal 里的一键修复，再重新打开；"
+                "数据与知识库没有丢失。被占用：" + "、".join(locked_paths))
         backup_path = ""
         state_existed = (self.root / upgrade_mod.STATE_FILE).is_file()
         try:
@@ -666,6 +753,12 @@ class Store:
                     f"升级迁移失败，已自动回滚到迁移前数据，未丢失"
                     f"业务线/任务/知识库/Key 设置。备份：{backup_path}。"
                     f"原因：{e}") from e
+            if self._is_db_locked(e):
+                raise RuntimeError(
+                    "数据库正被上次未退出的进程占用，迁移已中止以保护"
+                    "数据。请在任务管理器结束残留的 pythonw.exe，或运行 "
+                    "_internal 里的一键修复，再重新打开；数据与知识库"
+                    "没有丢失。") from e
             raise RuntimeError(f"数据迁移失败，已中止启动：{e}") from e
 
         migrated = bool(version_changed or schema_old or adopted)
@@ -725,9 +818,9 @@ class Store:
         if not path.exists():
             fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             os.close(fd)
-        conn = sqlite3.connect(str(path), timeout=5, factory=_Conn)
+        conn = sqlite3.connect(str(path), timeout=30, factory=_Conn)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA busy_timeout=30000")
         try:
             conn.execute("PRAGMA journal_mode=WAL")
         except sqlite3.Error:
@@ -754,6 +847,11 @@ class Store:
         """
         report = {"approvals_failed": 0, "tasks_recovered": 0,
                   "trash_restored": 0, "trash_cleaned": 0}
+        if getattr(self, "upgrade_status", {}).get("deferred"):
+            # 数据库被残留进程占用：恢复写操作一并延期，避免等锁
+            # 30 秒拖慢/卡住启动；锁释放后重开自动恢复。
+            report["deferred"] = True
+            return report
         try:
             with self.connect_global() as conn:
                 cur = conn.execute(
