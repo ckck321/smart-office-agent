@@ -19,7 +19,7 @@
 ## 设置向导门禁（无降级模式）
 
 - GET /api/version → `{name, version, version_label, data_dir}`
-  （版本单一来源 `app/version.py`，当前 v1.7.1；界面侧栏底部、
+  （版本单一来源 `app/version.py`，当前 v1.7.2；界面侧栏底部、
   设置页「关于」与窗口标题均以此显示）。
 - GET /api/setup/status → `{ready, data_dir, version, app:{name, version,
   version_label, data_dir}, sandbox, theme, upgrade, checks: [{id, name, ok, detail, fix}]}`
@@ -402,3 +402,7 @@
   usage_today 带 `cost_cny/cost_unknown_requests`。任务 input 可带
   `sensitive:true` 强制只走主力；未标记时按内容关键词判定，
   dispatch_info 带 `sensitive_reason`。
+
+## v1.7.2 新增/变更
+
+- 热升级后后端版本高于壳版本时正常启动，标题同步后端版本；后端崩溃自动恢复。
