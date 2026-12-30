@@ -187,16 +187,52 @@ def setup_status(store, project_root=PROJECT_ROOT, auth=None):
             verified_lines.append(line["name"])
         elif m["verified_expired"]:
             expired_lines.append(line["name"])
-    model_ok = bool(verified_lines)
-    detail = (f"已验证连通的线：{', '.join(verified_lines)}（验证结论 24 小时有效）"
-              if model_ok else "尚无一条线配置模型并通过连通性检测")
-    if expired_lines:
+    # v1.7.1：模型池与向导打通。池里已保存/已检测的 API 必须如实
+    # 显示，不再误报“尚无一条线配置模型”；池检测通过即连通性通过，
+    # 保存时已自动同步到线，建线时也会自动带入。
+    pool_conn = model_pool_mod.connectivity_summary(store.root)
+    model_ok = bool(verified_lines) or pool_conn["status"] == "ok"
+    action = None
+    if verified_lines:
+        detail = (f"已验证连通的线：{', '.join(verified_lines)}"
+                  "（验证结论 24 小时有效）")
+        fix = ""
+    elif pool_conn["status"] == "ok":
+        detail = (f"模型池「{pool_conn['entry_name']}」已保存并检测通过"
+                  f"（模型 {pool_conn['model']}）；保存时已自动同步到线，"
+                  "新建线也会自动带入")
+        fix = ""
+    elif pool_conn["status"] in ("saved_untested", "expired"):
+        detail = (f"模型池「{pool_conn['entry_name']}」API 已保存，"
+                  + ("检测已过期" if pool_conn["status"] == "expired"
+                     else "尚未检测")
+                  + "；点右侧一键检测，通过后自动同步到线")
+        fix = "点「一键检测已保存的 API」，不用重新填写 Key"
+        action = {"type": "test_pool_entry",
+                  "entry_id": pool_conn["entry_id"],
+                  "label": "一键检测已保存的 API"}
+    elif pool_conn["status"] == "failed":
+        detail = (f"模型池「{pool_conn['entry_name']}」API 已保存，"
+                  f"但检测失败：{pool_conn['detail']}")
+        fix = ("核对 Key/模型名/余额后点一键重新检测；"
+               "失败原因见上，不用重复保存")
+        action = {"type": "test_pool_entry",
+                  "entry_id": pool_conn["entry_id"],
+                  "label": "一键重新检测"}
+    else:
+        detail = "尚未保存模型 API"
+        fix = "在模型池或下方填写 API Key 保存，保存后会自动检测并同步到线"
+    if expired_lines and verified_lines:
         detail += f"；验证已过期需重新检测：{', '.join(expired_lines)}"
-    checks.append({
+    check_row = {
         "id": "model_api", "name": "模型 API 连通性", "ok": model_ok,
-        "detail": detail,
-        "fix": "" if model_ok else "请在设置向导填写模型 base_url、模型名与 API Key 并做连通性检测",
-    })
+        "detail": detail, "fix": fix,
+        "connectivity_status": ("ok" if verified_lines
+                                else pool_conn["status"]),
+    }
+    if action:
+        check_row["action"] = action
+    checks.append(check_row)
     return {"ready": all(c["ok"] for c in checks), "checks": checks,
             "auth": auth or {"mode": "dev_no_secret",
                              "notice": MANAGEMENT_NOTICE},
@@ -605,6 +641,23 @@ class App:
             model = dict(model)
             model.setdefault("allow_local", entry.get("allow_local", False))
             body["model"] = model
+        pool_entry = None
+        if token is None and not (model.get("api_key")
+                                  and model.get("base_url")
+                                  and model.get("model")):
+            # v1.7.1：建线自动带入模型池已检测通过的 API，
+            # 用户在模型池保存过就不用在向导/建线再填一遍。
+            summary = model_pool_mod.connectivity_summary(self.store.root)
+            if summary["status"] == "ok" and summary["entry_id"]:
+                pool_entry = model_pool_mod.get_entry_internal(
+                    self.store.root, summary["entry_id"])
+                model = dict(model)
+                model.update({
+                    "base_url": pool_entry["base_url"],
+                    "model": pool_entry["model"],
+                    "api_key": pool_entry["api_key"],
+                    "allow_local": bool(pool_entry.get("allow_local"))})
+                body["model"] = model
         line = self.store.create_line(
             name=body.get("name"), goal=body.get("goal", ""),
             template=body.get("template", "blank"),
@@ -613,6 +666,9 @@ class App:
             permissions=body.get("permissions"),
             charter=body.get("charter")
             if isinstance(body.get("charter"), dict) else None)
+        if pool_entry is not None:
+            self.store.set_model_verified(line["id"], True)
+            line = self.store.get_line(line["id"])
         if token is not None:
             try:
                 self.store.set_model_verified(line["id"], True)
@@ -1402,6 +1458,103 @@ class App:
         return {"base_url": chosen["base_url"], "model": chosen["model"],
                 "api_key": "", "_caller": caller,
                 "_pool_entry": chosen["name"]}
+
+
+    def _sync_pool_entry_to_lines(self, entry):
+        """检测通过的模型池条目自动同步到线（v1.7.1）。
+
+        主力同步到全部线；免费/备用只同步到尚无已验证模型的线，
+        不覆盖已有好配置。返回同步的线名列表。
+        """
+        synced = []
+        for line in self.store.list_lines():
+            full = self.store.get_line(line["id"])
+            m = full["model"]
+            already = bool(m["verified"] and m["has_api_key"]
+                           and m["base_url"] and m["model"])
+            same = (m["base_url"].rstrip("/") == entry["base_url"].rstrip("/")
+                    and m["model"] == entry["model"] and m["has_api_key"])
+            if entry.get("kind") != "main" and already and not same:
+                continue
+            self.store.update_line(line["id"], {"model": {
+                "base_url": entry["base_url"], "model": entry["model"],
+                "api_key": entry["api_key"],
+                "allow_local": bool(entry.get("allow_local"))}})
+            self.store.set_model_verified(line["id"], True)
+            synced.append(line["name"])
+        return synced
+
+    def test_model_pool_entry(self, entry_id):
+        """一键检测已保存的模型池 API；通过后自动同步到线。"""
+        entry = model_pool_mod.get_entry_internal(self.store.root, entry_id)
+        result = check_model(entry["base_url"], entry["api_key"],
+                             entry["model"],
+                             allow_local=bool(entry.get("allow_local")))
+        corrected = ""
+        if not result["ok"] and "模型列表中没有" in result.get("detail", ""):
+            # 服务连通但配置模型名不在列表（如 AMD 模型改名）：
+            # 自动改用列表里最合适的对话模型再检测，不让用户猜名。
+            try:
+                pool = model_pool_mod.fetch_models(self.store.root, entry_id)
+                pub = next((e for e in pool["entries"]
+                            if e["id"] == entry_id), {})
+                chat = [m["id"] for m in pub.get("available_models") or []
+                        if m.get("chat_capable") is not False]
+                if chat:
+                    best = max(chat, key=lambda mid: model_pool_mod.score_model(
+                        mid, "general", "normal")[0])
+                    retry = check_model(
+                        entry["base_url"], entry["api_key"], best,
+                        allow_local=bool(entry.get("allow_local")))
+                    if retry["ok"]:
+                        corrected = best
+                        result = retry
+                        result["detail"] += (
+                            f"；配置模型 {entry['model']} 不在服务商列表，"
+                            f"已自动改用 {best}")
+            except Exception:
+                pass
+        pool = model_pool_mod.record_connectivity(
+            self.store.root, entry_id, bool(result["ok"]),
+            result.get("detail", ""), model=corrected or None)
+        synced = []
+        if result["ok"]:
+            fresh = model_pool_mod.get_entry_internal(
+                self.store.root, entry_id)
+            synced = self._sync_pool_entry_to_lines(fresh)
+        pool["connectivity_result"] = {
+            "ok": bool(result["ok"]), "entry_id": entry_id,
+            "detail": result.get("detail", ""),
+            "synced_lines": synced,
+            "corrected_model": corrected,
+        }
+        return pool
+
+    def save_model_pool_entry(self, body):
+        """保存模型池条目后自动连通性检测 + 同步到线（v1.7.1）。
+
+        检测失败不回滚保存：状态明确标检测失败及原因，可一键重测。
+        """
+        before = {e["id"] for e in
+                  model_pool_mod.public_pool(self.store.root)["entries"]}
+        pool = model_pool_mod.save_entry(self.store.root, body or {})
+        entry_id = str((body or {}).get("id") or "").strip()
+        if not entry_id:
+            new = [e for e in pool["entries"] if e["id"] not in before]
+            entry_id = new[0]["id"] if new else ""
+        if entry_id:
+            try:
+                return self.test_model_pool_entry(entry_id)
+            except Exception as e:  # 检测异常不吞保存结果
+                pool = model_pool_mod.record_connectivity(
+                    self.store.root, entry_id, False,
+                    f"自动检测异常：{type(e).__name__}，请点一键重新检测")
+                pool["connectivity_result"] = {
+                    "ok": False, "entry_id": entry_id,
+                    "detail": f"自动检测异常：{type(e).__name__}",
+                    "synced_lines": [], "corrected_model": ""}
+                return pool
+        return pool
 
     def model_pool_test(self, body):
         sensitive = bool((body or {}).get("sensitive"))
@@ -2361,7 +2514,7 @@ def make_handler(app):
             if seg == ["api", "model-pool"] and method == "GET":
                 return 200, model_pool_mod.public_pool(app.store.root)
             if seg == ["api", "model-pool", "entries"] and method == "POST":
-                return 200, model_pool_mod.save_entry(app.store.root, body or {})
+                return 200, app.save_model_pool_entry(body or {})
             if seg == ["api", "model-pool", "settings"] and method == "POST":
                 return 200, model_pool_mod.save_settings(app.store.root, body or {})
             if len(seg) == 4 and seg[:3] == ["api", "model-pool", "entries"] \
@@ -2378,6 +2531,10 @@ def make_handler(app):
                     and seg[4] == "lock" and method == "POST":
                 return 200, model_pool_mod.set_locked_model(
                     app.store.root, seg[3], (body or {}).get("locked_model"))
+            if len(seg) == 5 and seg[:3] == ["api", "model-pool",
+                                             "entries"] \
+                    and seg[4] == "test-connectivity" and method == "POST":
+                return 200, app.test_model_pool_entry(seg[3])
             if seg == ["api", "notifications"] and method == "GET":
                 return 200, app.notifications()
             if seg == ["api", "search"] and method == "GET":
