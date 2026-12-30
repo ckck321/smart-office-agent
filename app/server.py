@@ -74,7 +74,7 @@ MANAGEMENT_NOTICE = (
     "正式启动应由启动器注入每实例秘密 MLA_BOOT_SECRET；"
     "无秘密为开发模式，令牌经首页发放，请勿把端口转发/共享给他人。")
 # 无需令牌的公开 GET（静态目录类，不含用户数据）
-PUBLIC_GET_PATHS = {"/api/version", "/api/templates",
+PUBLIC_GET_PATHS = {"/api/version", "/api/health", "/api/templates",
                     "/api/line-wizard/templates", "/api/quality/standards",
                     "/api/auth/token", "/api/auth/bootstrap"}
 
@@ -320,8 +320,20 @@ def _normalize_base_url(url):
 
 class App:
     def __init__(self, store=None, project_root=PROJECT_ROOT, static_dir=None,
-                 boot_secret=None):
-        self.store = store or Store()
+                 boot_secret=None, deferred_store=False):
+        # v1.6.6：HTTP 先绑定并提供 /api/health 就绪探针，Store
+        # （迁移/锁/移动硬盘大库）在后台初始化。旧版 Store 卡住时
+        # 端口根本不监听，启动器只能停在启动页干等。
+        self.store = store
+        self._startup_lock = threading.Lock()
+        self._startup = {"ready": store is not None,
+                         "stage": "ready" if store else "starting",
+                         "detail": "数据初始化完成" if store else "正在启动本地服务",
+                         "error": "", "started_at": time.time(),
+                         "updated_at": time.time()}
+        if store is None and not deferred_store:
+            self.store = Store(progress=self._set_startup)
+            self._set_startup("ready", "数据初始化完成")
         self.project_root = Path(project_root)
         self.static_dir = Path(static_dir) if static_dir else self.project_root / "static"
         # 每实例随机本地令牌（进程重启即换，旧令牌失效）
@@ -340,6 +352,52 @@ class App:
         self._bootstrap_code = os.environ.get("MLA_BOOTSTRAP_CODE") or ""
         self._bootstrap_expires = time.time() + 600
         self._session_lock = threading.Lock()
+        self._background_started = False
+        self._verification_tokens = {}
+        self._token_lock = threading.Lock()
+        self._sample_state = {"running": False, "line_id": None, "started_at": None}
+        self._sample_lock = threading.Lock()
+        if self.store is not None:
+            self._start_background_jobs()
+
+    def _set_startup(self, stage, detail=""):
+        with self._startup_lock:
+            self._startup.update(stage=stage, detail=detail,
+                                 updated_at=time.time(),
+                                 ready=(stage == "ready"))
+        print(f"[startup] {stage}: {detail}", flush=True)
+
+    def startup_status(self):
+        with self._startup_lock:
+            out = dict(self._startup)
+        out["elapsed_seconds"] = round(time.time() - out["started_at"], 1)
+        out.update(version_info())
+        return out
+
+    def begin_store_init(self, data_dir=None):
+        def run():
+            try:
+                store = Store(data_dir, progress=self._set_startup) if data_dir else Store(progress=self._set_startup)
+                self.store = store
+                try:
+                    updater_mod.start_auto_updater(store.root)
+                except Exception:
+                    pass
+                self._start_background_jobs()
+                self._set_startup("ready", "后端已就绪")
+            except Exception as e:  # noqa: BLE001 健康探针如实报告
+                import traceback; traceback.print_exc()
+                with self._startup_lock:
+                    self._startup.update(ready=False, stage="error",
+                                         error=f"{type(e).__name__}: {e}",
+                                         detail="数据初始化失败，请点一键修复",
+                                         updated_at=time.time())
+        threading.Thread(target=run, daemon=True, name="store-init").start()
+
+    def _start_background_jobs(self):
+        if self._background_started or self.store is None:
+            return
+        self._background_started = True
         try:
             resumed = knowledge_mod.resume_incomplete_scan(self.store.root)
             if not resumed.get("started"):
@@ -1805,7 +1863,6 @@ _SECURITY_HEADERS = [
 
 
 def make_handler(app):
-    store = app.store
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -1823,7 +1880,9 @@ def make_handler(app):
                 sys.stderr.write(line)
                 return
             try:
-                log_dir = Path(store.root) / "logs"
+                if app.store is None:
+                    return
+                log_dir = Path(app.store.root) / "logs"
                 log_dir.mkdir(parents=True, exist_ok=True)
                 log_file = log_dir / "http.log"
                 if log_file.exists() and log_file.stat().st_size > 2_000_000:
@@ -2018,6 +2077,14 @@ def make_handler(app):
                 if method in ("HEAD", "OPTIONS", "PATCH"):
                     self._send_json(405, {"error": f"不支持的方法：{method}"})
                     return
+                if path.startswith("/api/") and path not in (
+                        "/api/health", "/api/version", "/api/auth/session",
+                        "/api/auth/bootstrap", "/api/auth/token") \
+                        and app.store is None:
+                    st = app.startup_status()
+                    self._send_json(503, {"error": "后端正在初始化",
+                                          "startup": st})
+                    return
                 if path == "/api/auth/bootstrap" and method == "GET":
                     code_value = (query.get("code") or [""])[0]
                     if not app.consume_bootstrap_code(code_value):
@@ -2193,59 +2260,64 @@ def make_handler(app):
                                  "auth": app.auth_info()}
                 return 200, {"token": app.local_token,
                              "auth": app.auth_info()}
+            if seg == ["api", "health"] and method == "GET":
+                st = app.startup_status()
+                return (200 if st["ready"] else 503), st
             if seg == ["api", "version"] and method == "GET":
-                info = version_info(store.root)
+                info = version_info(app.store.root if app.store else None)
+                info["ready"] = app.startup_status()["ready"]
+                info["startup"] = app.startup_status()
                 if not self._read_authenticated():
                     info.pop("data_dir", None)
                 return 200, info
             if seg == ["api", "setup", "status"] and method == "GET":
-                return 200, setup_status(store, app.project_root,
+                return 200, setup_status(app.store, app.project_root,
                                          auth=app.auth_info())
             if seg == ["api", "setup", "check-model"] and method == "POST":
                 return 200, app.check_model_and_maybe_save(body)
             if seg == ["api", "setup", "sandbox"] and method == "GET":
                 return 200, {"sandbox": sandbox_mod.public_settings(
-                    store.get_sandbox_settings()),
-                    "setup": setup_status(store, app.project_root,
+                    app.store.get_sandbox_settings()),
+                    "setup": setup_status(app.store, app.project_root,
                                       auth=app.auth_info())}
             if seg == ["api", "setup", "sandbox"] and method in ("PUT", "POST"):
                 # 写接口已过 X-MLA-Token/CSRF 校验（_validate_request）
                 return 200, app.update_sandbox(body)
             if seg == ["api", "setup", "theme"] and method == "GET":
-                return 200, store.get_theme_settings()
+                return 200, app.store.get_theme_settings()
             if seg == ["api", "setup", "theme"] and method in ("PUT", "POST"):
-                return 200, store.update_theme_settings(body)
+                return 200, app.store.update_theme_settings(body)
             if seg == ["api", "update", "status"] and method == "GET":
-                return 200, updater_mod.status(store.root)
+                return 200, updater_mod.status(app.store.root)
             if seg == ["api", "update", "config"] and method == "POST":
-                return 200, updater_mod.save_config(store.root, body or {})
+                return 200, updater_mod.save_config(app.store.root, body or {})
             if seg == ["api", "update", "check"] and method == "POST":
-                return 200, updater_mod.check_update(store.root)
+                return 200, updater_mod.check_update(app.store.root)
             if seg == ["api", "update", "install"] and method == "POST":
                 return 202, updater_mod.install_update_async(
-                    store.root, confirm=(body or {}).get("confirm") is True)
+                    app.store.root, confirm=(body or {}).get("confirm") is True)
             if seg == ["api", "update", "restart"] and method == "POST":
-                return 200, updater_mod.request_restart(store.root)
+                return 200, updater_mod.request_restart(app.store.root)
             if seg == ["api", "model-pool"] and method == "GET":
-                return 200, model_pool_mod.public_pool(store.root)
+                return 200, model_pool_mod.public_pool(app.store.root)
             if seg == ["api", "model-pool", "entries"] and method == "POST":
-                return 200, model_pool_mod.save_entry(store.root, body or {})
+                return 200, model_pool_mod.save_entry(app.store.root, body or {})
             if seg == ["api", "model-pool", "settings"] and method == "POST":
-                return 200, model_pool_mod.save_settings(store.root, body or {})
+                return 200, model_pool_mod.save_settings(app.store.root, body or {})
             if len(seg) == 4 and seg[:3] == ["api", "model-pool", "entries"] \
                     and method == "DELETE":
-                return 200, model_pool_mod.delete_entry(store.root, seg[3])
+                return 200, model_pool_mod.delete_entry(app.store.root, seg[3])
             if seg == ["api", "model-pool", "test"] and method == "POST":
                 return 200, app.model_pool_test(body or {})
             if len(seg) == 5 and seg[:3] == ["api", "model-pool",
                                              "entries"] \
                     and seg[4] == "refresh-models" and method == "POST":
-                return 200, model_pool_mod.fetch_models(store.root, seg[3])
+                return 200, model_pool_mod.fetch_models(app.store.root, seg[3])
             if len(seg) == 5 and seg[:3] == ["api", "model-pool",
                                              "entries"] \
                     and seg[4] == "lock" and method == "POST":
                 return 200, model_pool_mod.set_locked_model(
-                    store.root, seg[3], (body or {}).get("locked_model"))
+                    app.store.root, seg[3], (body or {}).get("locked_model"))
             if seg == ["api", "notifications"] and method == "GET":
                 return 200, app.notifications()
             if seg == ["api", "search"] and method == "GET":
@@ -2257,55 +2329,55 @@ def make_handler(app):
             # ---- v1.5 运营中心 ----
             if seg == ["api", "operations", "overview"] and method == "GET":
                 return 200, ops_mod.overview(
-                    store, setup_status(store, app.project_root,
+                    app.store, setup_status(app.store, app.project_root,
                                         auth=app.auth_info()))
             if seg == ["api", "operations", "diagnostics"] \
                     and method in ("GET", "POST"):
                 return 200, ops_mod.diagnostics(
-                    store, app.project_root,
-                    setup_status(store, app.project_root,
+                    app.store, app.project_root,
+                    setup_status(app.store, app.project_root,
                                  auth=app.auth_info()))
             if seg == ["api", "operations", "onboarding"] \
                     and method == "GET":
-                return 200, ops_mod.onboarding(store)
+                return 200, ops_mod.onboarding(app.store)
             if seg == ["api", "operations", "onboarding"] \
                     and method == "POST":
-                return 200, ops_mod.save_onboarding(store, body or {})
+                return 200, ops_mod.save_onboarding(app.store, body or {})
             if seg == ["api", "operations", "costs"] and method == "GET":
                 try:
                     days = int((query.get("days") or ["7"])[0])
                 except ValueError:
                     days = 7
-                return 200, ops_mod.cost_board(store, days)
+                return 200, ops_mod.cost_board(app.store, days)
             if seg == ["api", "operations", "health"] and method == "GET":
-                return 200, ops_mod.health_board(store)
+                return 200, ops_mod.health_board(app.store)
             if seg == ["api", "operations", "results"] and method == "GET":
-                return 200, ops_mod.list_results(store)
+                return 200, ops_mod.list_results(app.store)
             if seg == ["api", "operations", "schedules"] \
                     and method == "GET":
-                return 200, {"schedules": ops_mod.list_schedules(store)}
+                return 200, {"schedules": ops_mod.list_schedules(app.store)}
             if seg == ["api", "operations", "schedules"] \
                     and method == "POST":
-                return 200, ops_mod.save_schedule(store, body or {})
+                return 200, ops_mod.save_schedule(app.store, body or {})
             if len(seg) == 4 and seg[:3] == ["api", "operations",
                                              "schedules"] \
                     and method == "DELETE":
-                return 200, ops_mod.delete_schedule(store, seg[3])
+                return 200, ops_mod.delete_schedule(app.store, seg[3])
             if len(seg) == 5 and seg[:3] == ["api", "operations",
                                              "schedules"] \
                     and seg[4] == "run" and method == "POST":
-                return 201, ops_mod.run_schedule_now(store, seg[3])
+                return 201, ops_mod.run_schedule_now(app.store, seg[3])
             if seg == ["api", "operations", "backup"] and method == "GET":
-                return 200, ops_mod.backup_status(store)
+                return 200, ops_mod.backup_status(app.store)
             if seg == ["api", "operations", "backup"] \
                     and method == "POST":
-                return 201, ops_mod.create_backup(store)
+                return 201, ops_mod.create_backup(app.store)
             if seg == ["api", "operations", "backup", "restore"] \
                     and method == "POST":
-                return 201, ops_mod.restore_backup(store, body or {})
+                return 201, ops_mod.restore_backup(app.store, body or {})
             if seg == ["api", "operations", "backup", "settings"] \
                     and method == "POST":
-                return 200, ops_mod.save_backup_settings(store, body or {})
+                return 200, ops_mod.save_backup_settings(app.store, body or {})
             if seg == ["api", "office", "status"] and method == "GET":
                 return 200, app.office_status()
             if seg == ["api", "templates"] and method == "GET":
@@ -2353,7 +2425,7 @@ def make_handler(app):
                     and method == "POST":
                 kind = quality_mod.normalize_template_kind(
                     (body or {}).get("kind", "proposal"))
-                sample_dir = store.root / "quality-samples"
+                sample_dir = app.store.root / "quality-samples"
                 if sample_dir.is_symlink():
                     raise ValidationError(
                         "quality-samples 为符号链接，已拒绝生成样品")
@@ -2371,225 +2443,225 @@ def make_handler(app):
                              "html": html_text, "quality": result}
             if seg == ["api", "capabilities"] and method == "GET":
                 return 200, cap_mod.catalog_view(
-                    store.root, (query.get("q") or [""])[0],
+                    app.store.root, (query.get("q") or [""])[0],
                     (query.get("category") or [""])[0])
             if seg == ["api", "capabilities", "recommend"] and method == "POST":
                 return 200, cap_mod.recommend(
-                    store.root, body.get("text", ""), body.get("roles"))
+                    app.store.root, body.get("text", ""), body.get("roles"))
             if seg == ["api", "capabilities", "custom"] and method == "POST":
-                return 201, cap_mod.add_custom_pack(store.root,
+                return 201, cap_mod.add_custom_pack(app.store.root,
                                                     body.get("url", ""))
             if len(seg) == 4 and seg[:2] == ["api", "capabilities"] \
                     and seg[3] == "install" and method == "POST":
                 return 200, cap_mod.install_pack(
-                    store.root, seg[2], confirm=body.get("confirm") is True)
+                    app.store.root, seg[2], confirm=body.get("confirm") is True)
             if len(seg) == 4 and seg[:2] == ["api", "capabilities"] \
                     and seg[3] == "skill-md" and method == "GET":
                 return 200, integrations_mod.export_skill_md(
-                    store.root, seg[2])
+                    app.store.root, seg[2])
             if seg == ["api", "capabilities", "import-skill"] \
                     and method == "POST":
                 return 200, integrations_mod.import_skill_md(
-                    store.root, body.get("content", ""),
+                    app.store.root, body.get("content", ""),
                     confirm=body.get("confirm") is True)
             if seg == ["api", "integrations"] and method == "GET":
-                return 200, integrations_mod.status(store.root)
+                return 200, integrations_mod.status(app.store.root)
             if seg == ["api", "integrations", "settings"] \
                     and method == "POST":
                 return 200, integrations_mod.save_settings(
-                    store.root, body or {})
+                    app.store.root, body or {})
             if seg == ["api", "integrations", "install"] \
                     and method == "POST":
                 return 200, integrations_mod.install_module(
-                    store.root, body.get("module", ""),
+                    app.store.root, body.get("module", ""),
                     confirm=body.get("confirm") is True)
             if seg == ["api", "integrations", "local-models"] \
                     and method == "GET":
-                return 200, integrations_mod.detect_local_models(store.root)
+                return 200, integrations_mod.detect_local_models(app.store.root)
             if seg == ["api", "integrations", "local-models", "add"] \
                     and method == "POST":
                 return 200, integrations_mod.add_local_model(
-                    store.root, body.get("provider", ""),
+                    app.store.root, body.get("provider", ""),
                     body.get("model", ""))
             if seg == ["api", "integrations", "mem0", "add"] \
                     and method == "POST":
                 return 200, integrations_mod.mem0_add(
-                    store.root, body.get("text", ""),
+                    app.store.root, body.get("text", ""),
                     line_id=body.get("line_id", ""))
             if seg == ["api", "integrations", "mem0", "search"] \
                     and method == "POST":
                 return 200, integrations_mod.mem0_search(
-                    store.root, body.get("query", ""),
+                    app.store.root, body.get("query", ""),
                     line_id=body.get("line_id", ""))
             if seg == ["api", "integrations", "openhands", "run"] \
                     and method == "POST":
                 return 200, integrations_mod.openhands_run(
-                    store, body.get("line_id", ""), body.get("task", ""))
+                    app.store, body.get("line_id", ""), body.get("task", ""))
             if seg == ["api", "mcp", "recommend"] and method == "POST":
                 return 200, {"recommendations": [
                     {k: v for k, v in r.items() if k != "server"}
                     for r in autoinstall_mod.recommend_mcp(
                         body.get("text", ""), body.get("roles"))],
                     "auto_install": autoinstall_mod.auto_install_enabled(
-                        store.root)}
+                        app.store.root)}
             if seg == ["api", "mcp", "search"] and method == "GET":
                 return 200, integrations_mod.mcp_search(
-                    store.root, (query.get("q") or [""])[0],
+                    app.store.root, (query.get("q") or [""])[0],
                     online=(query.get("online") or ["1"])[0] != "0")
             if seg == ["api", "mcp", "install"] and method == "POST":
                 return 200, integrations_mod.install_mcp(
-                    store.root, body.get("server") or {},
+                    app.store.root, body.get("server") or {},
                     confirm=body.get("confirm") is True,
                     env_values=body.get("env") or {})
             if seg == ["api", "mcp", "probe"] and method == "POST":
                 return 200, integrations_mod.probe_mcp(
-                    store.root, body.get("server_id", ""))
+                    app.store.root, body.get("server_id", ""))
             if seg == ["api", "autoinstall"] and method == "GET":
                 return 200, autoinstall_mod.jobs_view(
-                    store.root, (query.get("line_id") or [""])[0])
+                    app.store.root, (query.get("line_id") or [""])[0])
             if len(seg) == 4 and seg[:2] == ["api", "autoinstall"] \
                     and seg[3] == "confirm" and method == "POST":
-                autoinstall_mod._store_ref = store
-                return 200, autoinstall_mod.confirm_job(store.root, seg[2])
+                autoinstall_mod._store_ref = app.store
+                return 200, autoinstall_mod.confirm_job(app.store.root, seg[2])
             if len(seg) == 4 and seg[:2] == ["api", "autoinstall"] \
                     and seg[3] == "retry" and method == "POST":
-                autoinstall_mod._store_ref = store
-                return 200, autoinstall_mod.retry_job(store.root, seg[2])
+                autoinstall_mod._store_ref = app.store
+                return 200, autoinstall_mod.retry_job(app.store.root, seg[2])
             if seg == ["api", "autoinstall", "uninstall"] \
                     and method == "POST":
                 return 200, autoinstall_mod.uninstall(
-                    store.root, body.get("kind", ""),
+                    app.store.root, body.get("kind", ""),
                     body.get("item_id", ""))
             if seg == ["api", "mcp", "assign"] and method == "POST":
                 return 200, integrations_mod.assign_mcp(
-                    store, body.get("server_id", ""),
+                    app.store, body.get("server_id", ""),
                     body.get("line_id", ""), body.get("role", ""))
 
             if seg == ["api", "knowledge"] and method == "GET":
                 return 200, knowledge_mod.list_docs(
-                    store.root, (query.get("q") or [""])[0],
+                    app.store.root, (query.get("q") or [""])[0],
                     (query.get("category") or [""])[0])
             if seg == ["api", "knowledge", "repair"] and method == "POST":
-                return 200, knowledge_mod.repair_knowledge(store.root)
+                return 200, knowledge_mod.repair_knowledge(app.store.root)
             if seg == ["api", "knowledge", "search"] and method == "GET":
                 return 200, knowledge_mod.search(
-                    store.root, (query.get("q") or [""])[0])
+                    app.store.root, (query.get("q") or [""])[0])
             if seg == ["api", "knowledge", "storage"] and method == "GET":
-                return 200, knowledge_mod.storage_status(store.root)
+                return 200, knowledge_mod.storage_status(app.store.root)
             if seg == ["api", "knowledge", "storage", "migrate"] \
                     and method == "POST":
                 return 200, knowledge_mod.migrate_storage(
-                    store.root, body or {})
+                    app.store.root, body or {})
             if seg == ["api", "knowledge", "sources"] and method == "GET":
-                return 200, knowledge_mod.list_sources(store.root)
+                return 200, knowledge_mod.list_sources(app.store.root)
             if seg == ["api", "knowledge", "sources"] and method == "POST":
-                return 201, knowledge_mod.add_source(store.root, body or {})
+                return 201, knowledge_mod.add_source(app.store.root, body or {})
             if seg == ["api", "knowledge", "sources", "preview"] \
                     and method == "POST":
                 return 200, knowledge_mod.preview_source(
-                    store.root, body or {})
+                    app.store.root, body or {})
             if seg == ["api", "knowledge", "absorb-mode"] \
                     and method == "GET":
-                return 200, knowledge_mod.get_absorb_settings(store.root)
+                return 200, knowledge_mod.get_absorb_settings(app.store.root)
             if seg == ["api", "knowledge", "absorb-mode"] \
                     and method == "POST":
                 return 200, knowledge_mod.set_absorb_mode(
-                    store.root, body or {})
+                    app.store.root, body or {})
             if seg == ["api", "knowledge", "scan"] and method == "GET":
                 return 200, {"scan": knowledge_mod._scan_snapshot(),
                              "absorb": knowledge_mod.get_absorb_settings(
-                                 store.root)}
+                                 app.store.root)}
             if seg == ["api", "knowledge", "scan", "control"] \
                     and method == "POST":
                 return 200, knowledge_mod.control_scan(
-                    str((body or {}).get("action") or ""), store.root)
+                    str((body or {}).get("action") or ""), app.store.root)
             if seg == ["api", "knowledge", "scan-all"] \
                     and method == "POST":
                 return 200, knowledge_mod.scan_all_async(
-                    store.root, force=True)
+                    app.store.root, force=True)
             if seg == ["api", "knowledge", "ocr-pending"] \
                     and method == "POST":
-                return 200, knowledge_mod.process_pending_ocr(store.root)
+                return 200, knowledge_mod.process_pending_ocr(app.store.root)
             if len(seg) == 5 and seg[:3] == ["api", "knowledge", "sources"] \
                     and seg[4] == "scan" and method == "POST":
                 if (body or {}).get("async"):
                     return 200, knowledge_mod.scan_source_async(
-                        store.root, seg[3])
-                return 200, knowledge_mod.scan_source(store.root, seg[3])
+                        app.store.root, seg[3])
+                return 200, knowledge_mod.scan_source(app.store.root, seg[3])
             if len(seg) == 4 and seg[:3] == ["api", "knowledge", "sources"] \
                     and method == "DELETE":
-                return 200, knowledge_mod.delete_source(store.root, seg[3])
+                return 200, knowledge_mod.delete_source(app.store.root, seg[3])
             if len(seg) == 4 and seg[:3] == ["api", "knowledge", "docs"] \
                     and method == "GET":
-                return 200, knowledge_mod.preview_doc(store.root, seg[3])
+                return 200, knowledge_mod.preview_doc(app.store.root, seg[3])
             if len(seg) == 4 and seg[:3] == ["api", "knowledge", "docs"] \
                     and method in ("PUT", "POST"):
                 return 200, knowledge_mod.update_doc(
-                    store.root, seg[3], body or {})
+                    app.store.root, seg[3], body or {})
             if len(seg) == 4 and seg[:3] == ["api", "knowledge", "docs"] \
                     and method == "DELETE":
-                return 200, knowledge_mod.delete_doc(store.root, seg[3])
+                return 200, knowledge_mod.delete_doc(app.store.root, seg[3])
 
             if seg == ["api", "sample", "invoice-ledger", "run"] \
                     and method == "POST":
                 return 200, app.run_sample_ledger(body)
 
             if seg == ["api", "backup", "export"] and method == "GET":
-                return 200, store.export_backup()
+                return 200, app.store.export_backup()
             if seg == ["api", "backup", "import"] and method == "POST":
                 backup = body.get("backup", body)
-                return 201, store.import_backup(backup)
+                return 201, app.store.import_backup(backup)
 
             if seg == ["api", "approvals"] and method == "GET":
                 status = (query.get("status") or [None])[0]
-                return 200, approvals.list_approvals(store, status=status)
+                return 200, approvals.list_approvals(app.store, status=status)
             if seg == ["api", "approvals"] and method == "POST":
                 # 直创与 request_* 同一校验，无法绕过类型/目标检查
                 return 201, approvals.create_approval(
-                    store, body.get("type"), body.get("payload") or {})
+                    app.store, body.get("type"), body.get("payload") or {})
             if len(seg) == 4 and seg[:2] == ["api", "approvals"] \
                     and method == "POST":
                 if seg[3] == "approve":
-                    return 200, approvals.approve(store, seg[2])
+                    return 200, approvals.approve(app.store, seg[2])
                 if seg[3] == "reject":
                     return 200, approvals.reject(
-                        store, seg[2], body.get("comment", ""))
+                        app.store, seg[2], body.get("comment", ""))
 
             if seg == ["api", "examples"] and method == "GET":
-                return 200, {"examples": switches.list_examples(store)}
+                return 200, {"examples": switches.list_examples(app.store)}
             if len(seg) == 4 and seg[:2] == ["api", "examples"] \
                     and seg[3] == "toggle" and method == "POST":
                 enabled = body.get("enabled")
                 if not isinstance(enabled, bool):
                     raise ValidationError("enabled 必须是 true/false")
                 if enabled:
-                    return 200, switches.enable_example(store, seg[2])
+                    return 200, switches.enable_example(app.store, seg[2])
                 result = switches.disable_example(
-                    store, seg[2], force=body.get("force") is True)
+                    app.store, seg[2], force=body.get("force") is True)
                 return (409 if result.get("needs_confirm") else 200), result
             if seg == ["api", "interactions", "links"] and method == "GET":
-                return 200, switches.list_cross_links(store)
+                return 200, switches.list_cross_links(app.store)
             if seg == ["api", "interactions", "link"] \
                     and method in ("POST", "PUT"):
                 return 200, switches.set_cross_link(
-                    store, body.get("from_line"), body.get("to_line"),
+                    app.store, body.get("from_line"), body.get("to_line"),
                     body.get("enabled"))
             if seg == ["api", "interactions", "transfer"] and method == "POST":
                 return 201, approvals.request_transfer(
-                    store, body.get("from_line"), body.get("to_line"),
+                    app.store, body.get("from_line"), body.get("to_line"),
                     body.get("task_title"), body.get("payload"))
             if seg == ["api", "interactions", "share"] and method == "POST":
                 return 201, approvals.request_share(
-                    store, body.get("from_line"), body.get("to_line"),
+                    app.store, body.get("from_line"), body.get("to_line"),
                     body.get("path", ""))
 
             if seg == ["api", "lines"] and method == "GET":
-                return 200, store.list_lines()
+                return 200, app.store.list_lines()
             if seg == ["api", "lines"] and method == "POST":
                 return 201, app.create_line(body)
             if seg == ["api", "lines", "import"] and method == "POST":
                 config = body.get("config", body)
-                return 201, store.import_line(config)
+                return 201, app.store.import_line(config)
             if len(seg) >= 3 and seg[:2] == ["api", "lines"]:
                 return self._line_api(method, seg, body)
             return 404, {"error": f"接口不存在：{method} {path}"}
@@ -2608,7 +2680,7 @@ def make_handler(app):
                 raise PayloadTooLargeError("知识库单文件上限 50MB")
             data = self.rfile.read(length)
             return 201, knowledge_mod.import_bytes(
-                store.root, filename, data,
+                app.store.root, filename, data,
                 category=(query.get("category") or ["未分类"])[0],
                 tags=(query.get("tags") or [""])[0],
                 sensitive=(query.get("sensitive") or ["0"])[0] == "1")
@@ -2636,8 +2708,8 @@ def make_handler(app):
                     f"资料文件过大，单文件上限 {limit // 1024 // 1024}MB，"
                     "请压缩或拆分后重试")
             data = self.rfile.read(length)
-            info = materials_mod.save_material(store, line_id, filename, data)
-            guardrails.log_event(store, line_id, "material_uploaded",
+            info = materials_mod.save_material(app.store, line_id, filename, data)
+            guardrails.log_event(app.store, line_id, "material_uploaded",
                                  input_summary=info["name"],
                                  detail=f"{info['path']}（{info['size']} 字节）")
             return 201, info
@@ -2647,97 +2719,97 @@ def make_handler(app):
             rest = seg[3:]
             if not rest:
                 if method == "GET":
-                    return 200, store.get_line(line_id)
+                    return 200, app.store.get_line(line_id)
                 if method == "PUT":
                     return 200, app.update_line(line_id, body)
                 if method == "DELETE":
-                    approval = approvals.request_delete_line(store, line_id)
+                    approval = approvals.request_delete_line(app.store, line_id)
                     return 409, {
                         "error": "删除线必须走审批：已生成删除审批单，"
                                  "请在审批中心批准后再删除",
                         "approval_id": approval["id"], "approval": approval,
                     }
             if rest == ["clone"] and method == "POST":
-                return 201, store.clone_line(line_id, body.get("name"))
+                return 201, app.store.clone_line(line_id, body.get("name"))
             if rest == ["start"] and method == "POST":
-                before = store.get_line(line_id)
-                line = store.start_line(line_id)
+                before = app.store.get_line(line_id)
+                line = app.store.start_line(line_id)
                 if before["status"] != "running":
-                    guardrails.log_event(store, line_id, "line_started")
+                    guardrails.log_event(app.store, line_id, "line_started")
                 return 200, line
             if rest == ["stop"] and method == "POST":
-                before = store.get_line(line_id)
-                line = store.stop_line(line_id)
+                before = app.store.get_line(line_id)
+                line = app.store.stop_line(line_id)
                 if before["status"] != "stopped":
-                    guardrails.log_event(store, line_id, "line_stopped")
+                    guardrails.log_event(app.store, line_id, "line_stopped")
                 return 200, line
             if rest == ["materials"] and method == "DELETE":
                 return 200, materials_mod.delete_material(
-                    store, line_id, body.get("path", ""))
+                    app.store, line_id, body.get("path", ""))
             if rest == ["export"] and method == "GET":
-                return 200, store.export_line(line_id)
+                return 200, app.store.export_line(line_id)
             if rest == ["roles"] and method == "GET":
-                return 200, tasks_mod.list_roles(store, line_id)
+                return 200, tasks_mod.list_roles(app.store, line_id)
             if rest == ["roles"] and method == "PUT":
                 roles = body if isinstance(body, list) else body.get("roles", [])
-                return 200, tasks_mod.save_roles(store, line_id, roles)
+                return 200, tasks_mod.save_roles(app.store, line_id, roles)
             if rest == ["capabilities"] and method == "GET":
-                store.require_line(line_id)
-                return 200, cap_mod.line_assignments(store.root, line_id)
+                app.store.require_line(line_id)
+                return 200, cap_mod.line_assignments(app.store.root, line_id)
             if rest == ["capabilities"] and method == "POST":
-                store.require_line(line_id)
+                app.store.require_line(line_id)
                 result = cap_mod.assign_packs(
-                    store, line_id, body.get("selections") or [])
+                    app.store, line_id, body.get("selections") or [])
                 result["autoinstall"] = \
                     autoinstall_mod.trigger_pack_installs(
-                        store, line_id, body.get("selections") or [])
+                        app.store, line_id, body.get("selections") or [])
                 return 200, result
             if rest == ["install-status"] and method == "GET":
-                store.require_line(line_id)
+                app.store.require_line(line_id)
                 return 200, autoinstall_mod.role_install_status(
-                    store, line_id)
+                    app.store, line_id)
             if rest == ["capabilities"] and method == "DELETE":
-                store.require_line(line_id)
+                app.store.require_line(line_id)
                 return 200, cap_mod.unassign_pack(
-                    store, line_id, body.get("pack_id", ""),
+                    app.store, line_id, body.get("pack_id", ""),
                     body.get("role", ""))
             if rest == ["costs"] and method == "GET":
-                return 200, guardrails.list_costs(store, line_id)
+                return 200, guardrails.list_costs(app.store, line_id)
             if rest == ["logs"] and method == "GET":
-                return 200, guardrails.list_logs(store, line_id)
+                return 200, guardrails.list_logs(app.store, line_id)
             if rest == ["learning"] and method == "GET":
-                return 200, learning_mod.overview(store, line_id)
+                return 200, learning_mod.overview(app.store, line_id)
             if rest == ["learning", "settings"] and method in ("PUT", "POST"):
                 return 200, learning_mod.update_settings(
-                    store, line_id, body)
+                    app.store, line_id, body)
             if rest == ["learning", "report"] and method == "POST":
-                return 200, learning_mod.generate_report(store, line_id)
+                return 200, learning_mod.generate_report(app.store, line_id)
             if len(rest) == 4 and rest[:2] == ["learning", "adjustments"] \
                     and method == "POST":
                 return 200, learning_mod.decide_adjustment(
-                    store, line_id, rest[2], body.get("approve"))
+                    app.store, line_id, rest[2], body.get("approve"))
             if len(rest) == 4 and rest[:2] == ["learning", "rules"] \
                     and method == "POST":
                 if rest[3] == "delete":
                     return 200, learning_mod.delete_rule(
-                        store, line_id, body.get("rule_id", ""))
+                        app.store, line_id, body.get("rule_id", ""))
                 return 200, learning_mod.set_rule_enabled(
-                    store, line_id, rest[2] if rest[3] == "toggle"
+                    app.store, line_id, rest[2] if rest[3] == "toggle"
                     else body.get("rule_id", ""),
                     body.get("enabled"))
             if rest == ["tasks"] and method == "GET":
-                logs = guardrails.list_logs(store, line_id, limit=200)
+                logs = guardrails.list_logs(app.store, line_id, limit=200)
                 return 200, [{**t, "progress": progress_mod.task_progress(t, logs)}
-                             for t in tasks_mod.list_tasks(store, line_id)]
+                             for t in tasks_mod.list_tasks(app.store, line_id)]
             if rest == ["tasks"] and method == "POST":
                 task_input = body.get("input")
                 if isinstance(task_input, dict) and task_input.get("materials"):
                     task_input = dict(task_input)
                     task_input["materials"] = \
                         materials_mod.validate_task_materials(
-                            store, line_id, task_input["materials"])
+                            app.store, line_id, task_input["materials"])
                 task = tasks_mod.create_task(
-                    store, line_id, title=body.get("title"),
+                    app.store, line_id, title=body.get("title"),
                     goal=body.get("goal", ""),
                     assignee_role=body.get("assignee_role", ""),
                     input=task_input,
@@ -2745,19 +2817,19 @@ def make_handler(app):
                     priority=body.get("priority", "normal"),
                     deliverable=body.get("deliverable", ""))
                 deviation = charter_mod.deviation_check(
-                    store.get_line(line_id).get("charter"),
+                    app.store.get_line(line_id).get("charter"),
                     task["title"], task.get("goal", ""))
                 guardrails.log_event(
-                    store, line_id, "task_created",
+                    app.store, line_id, "task_created",
                     input_summary=task["title"],
                     detail=f"派活给岗位 {task.get('assignee_role') or '未分配'}"
                            f"（优先级 {task.get('priority') or 'normal'}）"
                            + (f"；偏离警告：{deviation['warning']}"
                               if deviation["warning"] else ""))
                 # 派活回执：如实说明排队/就绪状态，绝不假装已执行
-                status = setup_status(store, app.project_root)
+                status = setup_status(app.store, app.project_root)
                 missing = [c["name"] for c in status["checks"] if not c["ok"]]
-                line_now = store.get_line(line_id)
+                line_now = app.store.get_line(line_id)
                 if status["ready"] and line_now["status"] == "running":
                     queue_note = ("已派活并进入该岗位队列（排队中）。"
                                   "到任务列表点「运行」即开始执行。")
@@ -2789,18 +2861,18 @@ def make_handler(app):
                     if "approved" not in body:
                         raise ValidationError("审查必须传 approved=true/false")
                     task = tasks_mod.review_task(
-                        store, line_id, task_id,
+                        app.store, line_id, task_id,
                         approved=body.get("approved"),
                         comment=body.get("comment", ""))
                     if not body.get("approved"):
                         learning_mod.record_sample(
-                            store, line_id, "review_rejected",
+                            app.store, line_id, "review_rejected",
                             role=task.get("assignee_role", ""),
                             task_id=task["id"], title=task["title"],
                             detail="审查打回",
                             correction=body.get("comment", ""))
                     guardrails.log_event(
-                        store, line_id,
+                        app.store, line_id,
                         "task_review_approved" if body.get("approved")
                         else "task_review_rejected",
                         input_summary=task["title"],
@@ -2809,33 +2881,33 @@ def make_handler(app):
                                f"{'，人工回执' if task.get('receipt_manual') else ''}）")
                     return 200, task
                 if action == "cancel" and method == "POST":
-                    task = tasks_mod.cancel_task(store, line_id, task_id)
+                    task = tasks_mod.cancel_task(app.store, line_id, task_id)
                     learning_mod.record_sample(
-                        store, line_id, "task_cancelled",
+                        app.store, line_id, "task_cancelled",
                         role=task.get("assignee_role", ""),
                         task_id=task["id"], title=task["title"],
                         detail="用户取消任务")
-                    guardrails.log_event(store, line_id, "task_cancelled",
+                    guardrails.log_event(app.store, line_id, "task_cancelled",
                                          input_summary=task["title"])
                     return 200, task
                 if action == "reassign" and method == "POST":
-                    before = tasks_mod.get_task(store, line_id, task_id)
+                    before = tasks_mod.get_task(app.store, line_id, task_id)
                     task = tasks_mod.reassign_task(
-                        store, line_id, task_id,
+                        app.store, line_id, task_id,
                         body.get("assignee_role", ""))
                     learning_mod.record_sample(
-                        store, line_id, "task_reassigned",
+                        app.store, line_id, "task_reassigned",
                         role=before.get("assignee_role", ""),
                         task_id=task["id"], title=task["title"],
                         detail=f"改派给 {task.get('assignee_role')}")
                     guardrails.log_event(
-                        store, line_id, "task_reassigned",
+                        app.store, line_id, "task_reassigned",
                         input_summary=task["title"],
                         detail=f"由 {before.get('assignee_role') or '未分配'} "
                                f"转派给 {task.get('assignee_role')}")
                     return 200, task
                 if action == "artifacts" and method == "GET":
-                    return 200, tasks_mod.list_artifacts(store, line_id, task_id)
+                    return 200, tasks_mod.list_artifacts(app.store, line_id, task_id)
             return 404, {"error": "接口不存在"}
 
     return Handler
@@ -2876,13 +2948,21 @@ def make_server(host=DEFAULT_HOST, port=DEFAULT_PORT, app=None, store=None,
 
 
 def serve(host=DEFAULT_HOST, port=DEFAULT_PORT, data_dir=None):
-    store = Store(data_dir) if data_dir else Store()
-    app = App(store=store)
-    try:
-        updater_mod.start_auto_updater(store.root)
-    except Exception:  # noqa: BLE001 自动更新失败不阻断启动
-        pass
+    # v1.6.6：先绑定端口提供健康探针，再后台初始化 Store。
+    app = App(deferred_store=True)
     server = make_server(host=host, port=port, app=app)
+    print(f"[startup] listening: http://{host}:{server.server_address[1]}", flush=True)
+    app.begin_store_init(data_dir)
+    threading.Thread(target=server.serve_forever, daemon=True,
+                     name="http-server").start()
+    while app.store is None and app.startup_status()["stage"] != "error":
+        time.sleep(0.2)
+    if app.store is None:
+        # 健康探针保留 error 状态供启动器立即弹窗一键修复；
+        # 进程不退出，避免启动器只看到无日志的服务退出。
+        while True:
+            time.sleep(3600)
+    store = app.store
     status = setup_status(store)
     print(f"智能办公室 Agent 已启动：http://127.0.0.1:{port}")
     if os.environ.get("MLA_BOOT_SECRET"):
@@ -2902,7 +2982,8 @@ def serve(host=DEFAULT_HOST, port=DEFAULT_PORT, data_dir=None):
     for c in status["checks"]:
         print(f"  [{'✓' if c['ok'] else '✗'}] {c['name']}：{c['detail']}")
     try:
-        server.serve_forever()
+        while True:
+            time.sleep(3600)
     except KeyboardInterrupt:
         print("\n已停止")
     finally:
