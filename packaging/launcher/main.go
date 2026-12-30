@@ -36,6 +36,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -79,6 +80,41 @@ func msgBox(text string, icon uintptr) {
 }
 
 var exeRoot string
+
+// restartForUpdate 一键重启更新标志（监视线程写、主流程读，原子访问）。
+var restartForUpdate atomic.Bool
+
+func restartRequestPath() string {
+	return filepath.Join(exeRoot, "update-restart-request.json")
+}
+
+// consumeRestartRequest 检测并消费后端写的一键重启更新请求。
+func consumeRestartRequest() bool {
+	if _, err := os.Stat(restartRequestPath()); err != nil {
+		return false
+	}
+	_ = os.Remove(restartRequestPath())
+	restartForUpdate.Store(true)
+	logLine("收到一键重启更新请求，关窗重启")
+	return true
+}
+
+// relaunchForUpdate 停后端后重新拉起 exe，新进程启动时
+// applyPendingUpdate 自动完成替换（保留 data/knowledge，失败回滚）。
+func relaunchForUpdate(b *backend) {
+	if b != nil {
+		b.stop()
+		b.cmd = nil
+	}
+	// 等旧后端退出、单实例锁释放后再拉起（新进程也会等待锁）。
+	time.Sleep(800 * time.Millisecond)
+	cmd := exec.Command(filepath.Join(exeRoot, "智能办公室Agent.exe"))
+	cmd.Dir = exeRoot
+	if err := cmd.Start(); err != nil {
+		logLine("重启更新拉起新进程失败：%v", err)
+		msgBox("新版已准备好，但自动重开失败。\n请双击软件图标打开，即自动完成更新；数据与知识库保留。", 0x40)
+	}
+}
 
 func portableMode() bool {
 	// v1.5.3 极简：默认「数据随软件走」，软件文件夹可写就存
@@ -488,6 +524,10 @@ func edgeAppFallback(bootstrapURL string) bool {
 		// 进程已退出且连续多次找不到窗口才判定关闭。
 		missing := 0
 		for {
+			if consumeRestartRequest() {
+				killTree(cmd.Process.Pid)
+				return true
+			}
 			select {
 			case <-exited:
 				if findAppWindow() == 0 {
@@ -669,6 +709,9 @@ func main() {
 	if applyPendingUpdate() {
 		return // 已更新并启动新版，旧进程退出
 	}
+	// 清掉上次运行残留的重启请求，只认本次运行的请求；
+	// 必须在后端启动前清，避免误删用户刚点的请求。
+	_ = os.Remove(restartRequestPath())
 	initJob()
 
 	exe, err := os.Executable()
@@ -716,23 +759,24 @@ func main() {
 				"安装微软 WebView2 运行时后即可使用独立桌面窗口。\n"+
 				"关闭浏览器页面后，软件服务会随本提示确认后停止。", 0x40)
 		}
+		if restartForUpdate.Load() {
+			relaunchForUpdate(b)
+		}
 		return
 	}
 	defer w.Destroy()
 	// 全自动更新一键重启：后端写 update-restart-request.json 后，
 	// 壳监视到即关窗、停后端、重新启动 exe（启动时 applyPendingUpdate
 	// 自动完成替换，保留 data/knowledge，失败回滚）。
-	restartForUpdate := false
-	restartReq := filepath.Join(exeRoot, "update-restart-request.json")
-	_ = os.Remove(restartReq) // 清掉上次残留，只认本次运行的请求
 	go func() {
 		for {
-			time.Sleep(600 * time.Millisecond)
-			if _, err := os.Stat(restartReq); err == nil {
-				restartForUpdate = true
-				_ = os.Remove(restartReq)
-				logLine("收到一键重启更新请求，关窗重启")
-				w.Terminate()
+			time.Sleep(400 * time.Millisecond)
+			if consumeRestartRequest() {
+				// 关键：go-webview2 的 Terminate() 是 PostQuitMessage，
+				// 只投递到调用线程；在监视线程直接调用主窗口收不到，
+				// 表现为点「立即重启更新」没反应。必须 Dispatch 到
+				// 主线程执行，WM_QUIT 才会结束 w.Run()。
+				w.Dispatch(func() { w.Terminate() })
 				return
 			}
 		}
@@ -745,15 +789,7 @@ func main() {
 		w.Dispatch(func() { w.Navigate(b.bootstrapURL()) })
 	}()
 	w.Run() // 关闭窗口后返回，defer 停止后端
-	if restartForUpdate {
-		b.stop()
-		b.cmd = nil
-		// 等旧后端退出、单实例锁释放后再拉起（新进程启动时自动更新）
-		time.Sleep(800 * time.Millisecond)
-		cmd := exec.Command(filepath.Join(exeRoot, "智能办公室Agent.exe"))
-		if err := cmd.Start(); err != nil {
-			logLine("重启更新拉起新进程失败：%v", err)
-			msgBox("新版已准备好，请双击软件图标打开即自动完成更新。", 0x40)
-		}
+	if restartForUpdate.Load() {
+		relaunchForUpdate(b)
 	}
 }
