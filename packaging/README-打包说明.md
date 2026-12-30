@@ -6,7 +6,7 @@
 python3 packaging/build_portable.py
 ```
 
-产物覆盖 `~/workspace/your_files/` 两包：Windows 便携版 zip
+产物写入 `~/workspace/your_files/` 两包，文件名带版本号（如 `智能办公室Agent-Windows便携版-v1.6.5.zip`、`智能办公室Agent-源码-v1.6.5.zip`）：Windows 便携版 zip
 （根目录只有 `智能办公室Agent.exe` + `使用说明.txt` + `_internal/`）
 与源码 zip。脚本自动完成：版本同步（源头 `app/version.py`）→
 goversioninfo 锁版本生成图标/版本资源 → Go 交叉编译 WebView2
