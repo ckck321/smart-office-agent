@@ -14,13 +14,13 @@ import (
 func writeTree(t *testing.T, root, version string) {
 	t.Helper()
 	files := map[string]string{
-		exeName:                              "exe-" + version,
+		exeName:                              "MZexe-" + version,
 		filepath.Join("_internal", "run.py"): "run",
 		filepath.Join("_internal", "app", "version.py"):        "VERSION = \"" + version + "\"\n",
 		filepath.Join("_internal", "app", "server.py"):         "server",
-		filepath.Join("_internal", "runtime", "pythonw.exe"):   "pythonw",
-		filepath.Join("_internal", "runtime", "python312.dll"): "dll",
-		filepath.Join("_internal", "runtime", "python312.zip"): "zip",
+		filepath.Join("_internal", "runtime", "pythonw.exe"):   "MZpythonw",
+		filepath.Join("_internal", "runtime", "python312.dll"): "MZdll",
+		filepath.Join("_internal", "runtime", "python312.zip"): "PKzip",
 		filepath.Join("_internal", "static", "index.html"):     "<html>",
 		"使用说明.txt": "说明" + version,
 	}
@@ -194,4 +194,43 @@ func TestRecoverInterruptedUpdateRestoresPythonw(t *testing.T) {
 	if string(b) != "knowledge-keep" {
 		t.Fatal("knowledge damaged by recovery")
 	}
+}
+
+func TestCorruptPythonwDetectedAndRecovered(t *testing.T) {
+	root := setupRoot(t)
+	backup := filepath.Join(root, ".update-backup", "20260101-000000")
+	writeTree(t, backup, appVersion)
+	// 半替换截断：文件存在但 MZ 头损坏
+	if err := os.WriteFile(filepath.Join(root, "_internal", "runtime", "pythonw.exe"),
+		[]byte("truncated"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateProgramTree(root, ""); err == nil {
+		t.Fatal("corrupt pythonw must fail validation")
+	}
+	journal := updateJournal{Version: "v9.9.9", Phase: "swapping", Backup: backup}
+	if err := writeJSONAtomic(journalPath(), journal); err != nil {
+		t.Fatal(err)
+	}
+	recoverInterruptedUpdate()
+	if err := validateProgramTree(root, appVersion); err != nil {
+		t.Fatalf("recovery from corrupt tree failed: %v", err)
+	}
+}
+
+func TestStaleUpdateLockOwnerDeadCleared(t *testing.T) {
+	root := setupRoot(t)
+	lock := filepath.Join(root, ".update", "apply.lock")
+	if err := os.MkdirAll(filepath.Dir(lock), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 重启电脑后残留锁：持锁 pid 不存在/不是本软件，立即清理不堵 30 分钟
+	if err := os.WriteFile(lock, []byte("999999 2026-01-01T00:00:00Z"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	unlock, ok := acquireUpdateLock()
+	if !ok {
+		t.Fatal("stale lock with dead owner must be cleared")
+	}
+	unlock()
 }
