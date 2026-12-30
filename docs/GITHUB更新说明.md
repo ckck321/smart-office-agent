@@ -61,3 +61,7 @@ cd vendor/deer-flow && git checkout bb78b6d65010565d93c09bc05d86e3e5fdd68116
 ## v1.6.5 压缩包带版本号
 
 便携包/源码包文件名含版本号（`智能办公室Agent-Windows便携版-vX.Y.Z.zip`、`智能办公室Agent-源码-vX.Y.Z.zip`）；Release 资产与 SHA256SUMS 同步，更新器优先认带版本号便携包并兼容旧名。
+
+## v1.6.6 启动卡死紧急修复
+
+带版本号便携包覆盖保留 data/knowledge；之后自动更新。
