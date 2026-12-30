@@ -122,6 +122,53 @@ func findShellProcesses() []int {
 	return out
 }
 
+// findResidualBackends 枚举同路径残留后端 pythonw（exe 全路径须与
+// 本软件 _internal/runtime/pythonw.exe 精确一致，防误杀其他软件的
+// pythonw）。残留后端吸收写库会锁住数据库，导致新版迁移
+// database is locked 中止启动（v1.6.3 实机日志）。
+func findResidualBackends() []int {
+	h, _, _ := snapshotW.Call(0x2, 0)
+	if h == 0 || h == ^uintptr(0) {
+		return nil
+	}
+	defer closeHandle.Call(h)
+	want := filepath.Join(exeRoot, "_internal", "runtime", "pythonw.exe")
+	var out []int
+	entry := processEntry32{}
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	r, _, _ := procFirstW.Call(h, uintptr(unsafe.Pointer(&entry)))
+	for r != 0 {
+		pid := int(entry.ProcessID)
+		if pid != os.Getpid() {
+			if exe, _, ok := processIdentity(pid); ok &&
+				strings.EqualFold(filepath.Clean(exe), filepath.Clean(want)) {
+				out = append(out, pid)
+			}
+		}
+		entry.Size = uint32(unsafe.Sizeof(entry))
+		r, _, _ = procNextW.Call(h, uintptr(unsafe.Pointer(&entry)))
+	}
+	return out
+}
+
+// killResidualBackends 启动前结束同路径残留 pythonw 并等其退出，
+// 释放数据库锁。仅在已拿到单实例锁（无正常窗口）后调用。
+func killResidualBackends() []string {
+	procs := findResidualBackends()
+	if len(procs) == 0 {
+		return nil
+	}
+	logLine("发现同路径残留后端 pythonw %v，结束以释放数据库锁", procs)
+	for _, pid := range procs {
+		killTree(pid)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) && len(findResidualBackends()) > 0 {
+		time.Sleep(400 * time.Millisecond)
+	}
+	return []string{"残留的旧后端进程（释放数据库锁）"}
+}
+
 // acquireMutexOnce 尝试获取单实例 mutex;已被占用时关闭本次句柄
 // 再返回 false(关键:不关句柄会让 mutex 永不消失)。
 func acquireMutexOnce() bool {
@@ -236,6 +283,7 @@ func lockOwnerPid(path string) int {
 // 调用,避免误删正在运行实例的状态)。返回已清理项说明。
 func cleanupStaleState() []string {
 	var done []string
+	done = append(done, killResidualBackends()...)
 	// 失效 pid 文件:进程不存在或身份不符(PID 已复用)即清
 	if rec, ok := readPidRecord(); ok && !identityMatches(rec) {
 		if err := os.Remove(pidFile()); err == nil {
@@ -292,7 +340,7 @@ func startupFailure(reason string) {
 		"软件文件夹:" + exeRoot + "\n" +
 		"日志文件:" + logFilePath() + "\n\n" +
 		"最近日志:\n" + logTail(6) + "\n\n" +
-		"点「是」一键修复并重试(清理残留锁/恢复程序/重建窗口缓存," +
+		"点「是」一键修复并重试(结束残留 pythonw 释放数据库锁/清理残留锁/恢复程序/重建窗口缓存," +
 		"不动 data 与 knowledge);点「否」关闭。\n" +
 		"仍打不开请截图本弹窗和软件文件夹发给支持。"
 	if msgBoxYesNo(text) {
