@@ -15,7 +15,7 @@ class StartupRepair163(unittest.TestCase):
         s=self.read("packaging/launcher/main.go")
         self.assertIn("--repair", s)
         self.assertIn("cleanupStaleState()", s)
-        self.assertIn("attempts >= 3", s)
+        self.assertIn("attempts >= 2", s)
         self.assertNotIn("deadline := time.Now().Add(15 * time.Second)", s)
     def test_integrity_and_stale_lock(self):
         s=self.read("packaging/launcher/update.go")
