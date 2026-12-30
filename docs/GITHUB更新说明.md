@@ -57,3 +57,7 @@ cd vendor/deer-flow && git checkout bb78b6d65010565d93c09bc05d86e3e5fdd68116
 - 界面顶部提示「新版已准备好，重启自动更新」：点「立即重启更新」一键完成；点「下次启动再说」则下次打开自动完成。data/knowledge 保留，失败回滚。
 - 「检查更新」按钮保留，可随时手动查。
 - 私有仓库只需授权一次：软件设置里有四步只读 Token 引导（Contents Read-only，只选本仓库），保存后以后全自动。仓库改公开则免 Token，但代码任何人可见。
+
+## v1.6.5 压缩包带版本号
+
+便携包/源码包文件名含版本号（`智能办公室Agent-Windows便携版-vX.Y.Z.zip`、`智能办公室Agent-源码-vX.Y.Z.zip`）；Release 资产与 SHA256SUMS 同步，更新器优先认带版本号便携包并兼容旧名。
