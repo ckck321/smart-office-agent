@@ -9,13 +9,13 @@
       "Build": 0,
       "Major": 1,
       "Minor": 6,
-      "Patch": 4
+      "Patch": 5
     },
     "ProductVersion": {
       "Build": 0,
       "Major": 1,
       "Minor": 6,
-      "Patch": 4
+      "Patch": 5
     }
   },
   "IconPath": "app.ico",
@@ -24,12 +24,12 @@
     "Comments": "智能办公室 Agent Windows 桌面壳（WebView2 独立窗口）",
     "CompanyName": "智能办公室 Agent",
     "FileDescription": "智能办公室 Agent",
-    "FileVersion": "1.6.4",
+    "FileVersion": "1.6.5",
     "InternalName": "智能办公室Agent",
     "LegalCopyright": "",
     "OriginalFilename": "智能办公室Agent.exe",
     "ProductName": "智能办公室 Agent",
-    "ProductVersion": "1.6.4"
+    "ProductVersion": "1.6.5"
   },
   "VarFileInfo": {
     "Translation": {
