@@ -1011,8 +1011,9 @@ function renderUpgradeStatus(upgrade) {
   if (!strip) return;
   if (!upgrade || !upgrade.show_progress) { strip.hidden = true; return; }
   strip.hidden = false;
-  $("#upgrade-title").textContent =
-    "已无缝升级到 " + (upgrade.version_label || upgrade.to_version || "");
+  $("#upgrade-title").textContent = upgrade.deferred
+    ? "升级记录已延期（数据库被占用），软件已正常打开"
+    : "已无缝升级到 " + (upgrade.version_label || upgrade.to_version || "");
   $("#upgrade-message").textContent = upgrade.message ||
     "业务线、任务、Key 设置与知识库索引已保留，无需重新吸收。";
   const percent = Math.max(0, Math.min(100, Number(upgrade.percent) || 0));
