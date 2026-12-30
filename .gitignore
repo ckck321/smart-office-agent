@@ -1,0 +1,42 @@
+# 用户数据与知识库（永不入库）
+data/
+knowledge/
+.update/
+.update-backup/
+update-pending.json
+update-result.json
+
+# 密钥与本机配置
+.env
+*.env
+update_config.json
+model_pool.json
+config.yaml
+*.pem
+*.key
+
+# 缓存与构建产物
+__pycache__/
+*.pyc
+.venv/
+capability_env/
+*.zip
+*.exe
+*.syso
+dist/
+build/
+*.log
+*.db
+*.sqlite
+*.sqlite3
+
+# DeerFlow 上游本体（137MB，按 docs/GITHUB更新说明.md 重新获取；
+# 便携版 Release 包内含后端精简版）
+vendor/deer-flow/
+
+# 截图与本地杂项
+docs/ui-screenshots/
+.DS_Store
+Thumbs.db
+数据在本机.txt
+便携模式.txt
