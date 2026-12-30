@@ -414,9 +414,13 @@ _internal/docs/GITHUB更新说明.md。
 发布、付款、对外发送、删除仍走「审批中心」。开关动作会记入
 两条线的审计日志，状态重启后保持。
 
-【故障排查】双击 _internal 里的「故障排查-显示日志.bat」
-会显示日志黑框，把报错截图反馈。平时不要用这个入口。
-日志文件在 %APPDATA%\\MultiLineAgent\\logs\\。
+【故障排查】双击没反应/重启电脑后打不开：先再双击一次（已有窗口
+会自动唤醒；后台进程无窗口时会弹窗确认结束并重开）。仍不行双击
+_internal 里的「一键修复.vbs」（清理残留锁、恢复程序、重建窗口
+缓存，不动 data/knowledge）。启动失败弹窗会显示日志路径，日志在
+软件文件夹 data\\logs\\launcher.log。反馈时截图弹窗和软件文件夹
+（确认 exe、_internal、data、knowledge 是否齐全、盘符是否变化）。
+「故障排查-显示日志.bat」会显示日志黑框，平时不要用这个入口。
 
 【数据】默认随软件走：业务线、任务、设置存软件文件夹 data/，
 知识库存 knowledge/。关掉开关才存本机 %APPDATA%\\MultiLineAgent。
@@ -425,7 +429,9 @@ _internal/docs/GITHUB更新说明.md。
 本机模式另删 %APPDATA%\\MultiLineAgent。
 
 【常见问题】
-- 双击没反应：确认已完整解压；等几秒看窗口是否弹出。
+- 双击没反应：确认已完整解压；再双击一次唤醒已有窗口；仍无反应
+  用 _internal\\一键修复.vbs，或截图弹窗与软件文件夹反馈。移动硬盘
+  盘符变化时快捷方式会失效，直接进软件文件夹双击 exe。
 - 端口占用：软件默认用 8765 端口，被其他程序占用时会自动
   换用 8766 起的空闲端口，无需手动处理；若仍启动失败，
   先关掉旧版软件窗口后重试，并查看日志。
@@ -585,6 +591,13 @@ def stage_portable(stage: Path):
         'root = fso.GetParentFolderName('
         'fso.GetParentFolderName(WScript.ScriptFullName))\n'
         f'sh.Run """" & root & "\\{EXE_NAME}"" --stop", 0, False\n',
+        encoding="utf-8")
+    (internal / "一键修复.vbs").write_text(
+        'Set sh = CreateObject("WScript.Shell")\n'
+        'Set fso = CreateObject("Scripting.FileSystemObject")\n'
+        'root = fso.GetParentFolderName('
+        'fso.GetParentFolderName(WScript.ScriptFullName))\n'
+        f'sh.Run """" & root & "\\{EXE_NAME}"" --repair", 0, False\n',
         encoding="utf-8")
     (internal / "故障排查-显示日志.bat").write_bytes((
         "@echo off\r\nchcp 65001 >nul\r\n"
