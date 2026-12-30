@@ -55,6 +55,11 @@ const (
 // onBackendProgress 启动进度回调（窗口加载页显示），可为 nil。
 var onBackendProgress func(string)
 
+// v1.6.7：一键修复竞态标志。修复时 startBackend 协程必须立即
+// 停止重试/拉起后端，否则它与修复拉起的新实例抢锁抢端口，
+// 点两次修复都像没反应。
+var repairing atomic.Bool
+
 func backendProgress(msg string) {
 	logLine("启动进度：%s", msg)
 	if onBackendProgress != nil {
@@ -634,6 +639,9 @@ func startBackend(internal, pythonw, runPy string) (*backend, error) {
 	attempts := 0
 	exitedCount := 0
 	for _, port := range candidates {
+		if repairing.Load() {
+			return nil, fmt.Errorf("一键修复中，停止本次启动")
+		}
 		// 后端起不来时不再逐端口重试数分钟无窗口：最多尝试 3 次，
 		// 后端连续退出 2 次判定为程序/数据问题，立即弹窗给日志。
 		if attempts >= 2 || exitedCount >= 2 {
@@ -691,6 +699,10 @@ func startBackend(internal, pythonw, runPy string) (*backend, error) {
 		lastProgress := time.Time{}
 		ready := false
 		for time.Now().Before(deadline) {
+			if repairing.Load() {
+				killTree(cmd.Process.Pid)
+				return nil, fmt.Errorf("一键修复中，停止本次启动")
+			}
 			if h, isApp := probeHealth(port); isApp {
 				if h.Version != appVersion {
 					logLine("端口 %d 上服务版本 v%s 与壳 v%s 不一致", port, h.Version, appVersion)
@@ -845,9 +857,14 @@ func main() {
 		})
 	}
 	_ = w.Bind("mlaRepair", func() {
+		if !repairing.CompareAndSwap(false, true) {
+			return // 防重复点击并发修复
+		}
+		logLine("用户点击一键修复：停止启动重试、结束残留后端清锁后重开")
 		if b := backendPtr.Load(); b != nil {
 			b.stop()
 		}
+		killResidualBackends()
 		repairAndRelaunch()
 	})
 	go func() {
