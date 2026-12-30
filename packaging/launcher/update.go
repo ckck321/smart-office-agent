@@ -167,6 +167,24 @@ func validateProgramTree(root, expectVersion string) error {
 			return fmt.Errorf("程序不完整，%s 为空", rel)
 		}
 	}
+	// 截断/半替换的二进制存在但已损坏：校验 PE(MZ) 与 zip(PK) 头
+	for rel, magic := range map[string]string{
+		exeName: "MZ",
+		filepath.Join("_internal", "runtime", "pythonw.exe"):   "MZ",
+		filepath.Join("_internal", "runtime", "python312.dll"): "MZ",
+		filepath.Join("_internal", "runtime", "python312.zip"): "PK",
+	} {
+		f, err := os.Open(filepath.Join(root, rel))
+		if err != nil {
+			return fmt.Errorf("程序不完整，缺 %s", rel)
+		}
+		head := make([]byte, 2)
+		_, readErr := io.ReadFull(f, head)
+		f.Close()
+		if readErr != nil || string(head) != magic {
+			return fmt.Errorf("程序文件损坏（半替换/截断）：%s", rel)
+		}
+	}
 	if expectVersion != "" {
 		got := treeVersion(root)
 		want := strings.TrimPrefix(expectVersion, "v")
@@ -336,6 +354,19 @@ func recoverInterruptedUpdate() bool {
 			}
 		}
 	}
+	// 备份/暂存都不可用时，用 pending 更新包解压恢复完整程序
+	if data, err := os.ReadFile(filepath.Join(exeRoot, "update-pending.json")); err == nil {
+		var m updateManifest
+		if json.Unmarshal(data, &m) == nil && m.Zip != "" {
+			if zipPath, err := safeJoin(exeRoot, m.Zip); err == nil {
+				work := filepath.Join(exeRoot, ".update", "recover-extract")
+				_ = os.RemoveAll(work)
+				if src, err := extractUpdate(zipPath, work); err == nil {
+					candidates = append(candidates, src)
+				}
+			}
+		}
+	}
 	for _, cand := range candidates {
 		if validateProgramTree(cand, "") != nil {
 			continue
@@ -374,7 +405,8 @@ func acquireUpdateLock() (func(), bool) {
 			return func() { _ = os.Remove(lock) }, true
 		}
 		if info, err := os.Stat(lock); err == nil &&
-			time.Since(info.ModTime()) > 30*time.Minute {
+			(!processIsApp(lockOwnerPid(lock)) ||
+				time.Since(info.ModTime()) > 30*time.Minute) {
 			_ = os.Remove(lock)
 			continue
 		}
