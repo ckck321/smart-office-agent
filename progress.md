@@ -482,3 +482,14 @@ exe 形态软件，内置 DeerFlow（MIT）+ 优秀开源组件优化；多条�
 窗口唤醒、后台无窗口进程确认接管、残留锁清理、MZ/PK 完整性、
 pending 包恢复、后端重试上限、失败弹窗+日志+一键修复入口。
 Windows 实机待用户确认（当前已装旧版需先手动覆盖/更新到本版才生效）。
+
+## v1.6.4 启动迁移锁修复（2026-12-30）
+
+用户日志 v1.6.3 store.py _run_upgrade 数据迁移失败 database is
+locked 中止启动。根因残留旧后端 pythonw 持写锁。修复：启动器
+cleanupStaleState 先结束同路径残留 pythonw（全路径精确匹配）；
+Store 迁移前 _wait_db_writable 探锁等待重试、连接 busy_timeout
+30 秒+WAL；结构已最新迁移延期不中止（界面白话+一键修复指引，
+启动恢复写操作同步延期），结构需迁移时白话报错。新增
+tests/test_upgrade_locked164.py 3 项。指导用户任务管理器结束
+pythonw 再开，或覆盖本版后双击（启动器自动清理残留）。
