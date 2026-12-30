@@ -19,7 +19,7 @@
 ## 设置向导门禁（无降级模式）
 
 - GET /api/version → `{name, version, version_label, data_dir}`
-  （版本单一来源 `app/version.py`，当前 v1.6.6；界面侧栏底部、
+  （版本单一来源 `app/version.py`，当前 v1.6.7；界面侧栏底部、
   设置页「关于」与窗口标题均以此显示）。
 - GET /api/setup/status → `{ready, data_dir, version, app:{name, version,
   version_label, data_dir}, sandbox, theme, upgrade, checks: [{id, name, ok, detail, fix}]}`
