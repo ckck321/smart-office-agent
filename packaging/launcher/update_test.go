@@ -1,0 +1,197 @@
+package main
+
+import (
+	"archive/zip"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func writeTree(t *testing.T, root, version string) {
+	t.Helper()
+	files := map[string]string{
+		exeName:                              "exe-" + version,
+		filepath.Join("_internal", "run.py"): "run",
+		filepath.Join("_internal", "app", "version.py"):        "VERSION = \"" + version + "\"\n",
+		filepath.Join("_internal", "app", "server.py"):         "server",
+		filepath.Join("_internal", "runtime", "pythonw.exe"):   "pythonw",
+		filepath.Join("_internal", "runtime", "python312.dll"): "dll",
+		filepath.Join("_internal", "runtime", "python312.zip"): "zip",
+		filepath.Join("_internal", "static", "index.html"):     "<html>",
+		"使用说明.txt": "说明" + version,
+	}
+	for rel, body := range files {
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func makeUpdateZip(t *testing.T, root, version string, omit string) (string, string) {
+	t.Helper()
+	stage := filepath.Join(root, "pkg-src")
+	writeTree(t, stage, version)
+	if omit != "" {
+		_ = os.Remove(filepath.Join(stage, omit))
+	}
+	zipPath := filepath.Join(root, ".update", "update-v"+version+".zip")
+	if err := os.MkdirAll(filepath.Dir(zipPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	err = filepath.Walk(stage, func(p string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return err
+		}
+		rel, _ := filepath.Rel(root, p)
+		// 包内顶层文件夹模拟真实便携包结构
+		arc := filepath.Join("智能办公室Agent-Windows便携版",
+			rel[len("pkg-src")+1:])
+		w, err := zw.Create(filepath.ToSlash(arc))
+		if err != nil {
+			return err
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		_, err = w.Write(data)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.RemoveAll(stage)
+	raw, _ := os.ReadFile(zipPath)
+	sum := sha256.Sum256(raw)
+	manifest := updateManifest{Version: "v" + version,
+		Zip:    ".update/update-v" + version + ".zip",
+		Sha256: hex.EncodeToString(sum[:]), Repo: "ckck321/smart-office-agent"}
+	if err := writeJSONAtomic(filepath.Join(root, "update-pending.json"), manifest); err != nil {
+		t.Fatal(err)
+	}
+	return zipPath, manifest.Sha256
+}
+
+func setupRoot(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	exeRoot = root
+	renameRetryDelay = 0
+	renameRetries = 2
+	prepareForUpdate = nil
+	launched := false
+	launchUpdatedExe = func() error { launched = true; return nil }
+	t.Cleanup(func() { _ = launched })
+	writeTree(t, root, appVersion)
+	for _, d := range []string{"data", "knowledge"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, d, "keep.txt"),
+			[]byte(d+"-keep"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return root
+}
+
+func TestApplyPendingUpdateEndToEnd(t *testing.T) {
+	root := setupRoot(t)
+	makeUpdateZip(t, root, "9.9.9", "")
+	if !applyPendingUpdate() {
+		t.Fatal("apply should relaunch")
+	}
+	if got := treeVersion(root); got != "9.9.9" {
+		t.Fatalf("version=%s want 9.9.9", got)
+	}
+	if err := validateProgramTree(root, "9.9.9"); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{"data", "knowledge"} {
+		b, err := os.ReadFile(filepath.Join(root, d, "keep.txt"))
+		if err != nil || string(b) != d+"-keep" {
+			t.Fatalf("%s not preserved: %s %v", d, b, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "update-pending.json")); !os.IsNotExist(err) {
+		t.Fatal("pending should be removed after success")
+	}
+}
+
+func TestIncompletePackageRejectedOldIntact(t *testing.T) {
+	root := setupRoot(t)
+	makeUpdateZip(t, root, "9.9.9",
+		filepath.Join("_internal", "runtime", "pythonw.exe"))
+	if applyPendingUpdate() {
+		t.Fatal("incomplete package must not apply")
+	}
+	if err := validateProgramTree(root, appVersion); err != nil {
+		t.Fatalf("old tree damaged: %v", err)
+	}
+}
+
+func TestBackendBusyDefersAndRetainsPending(t *testing.T) {
+	root := setupRoot(t)
+	makeUpdateZip(t, root, "9.9.9", "")
+	prepareForUpdate = func() error { return fmt.Errorf("旧版服务仍在运行") }
+	if applyPendingUpdate() {
+		t.Fatal("busy backend must defer")
+	}
+	data, err := os.ReadFile(filepath.Join(root, "update-pending.json"))
+	if err != nil {
+		t.Fatalf("pending must be retained: %v", err)
+	}
+	var m updateManifest
+	if json.Unmarshal(data, &m) != nil || m.Attempts != 1 {
+		t.Fatalf("attempts not recorded: %+v", m)
+	}
+	if err := validateProgramTree(root, appVersion); err != nil {
+		t.Fatal(err)
+	}
+	// 旧后端退出后重试成功
+	prepareForUpdate = nil
+	if !applyPendingUpdate() || treeVersion(root) != "9.9.9" {
+		t.Fatal("retry should succeed")
+	}
+}
+
+func TestRecoverInterruptedUpdateRestoresPythonw(t *testing.T) {
+	root := setupRoot(t)
+	backup := filepath.Join(root, ".update-backup", "20260101-000000")
+	writeTree(t, backup, appVersion)
+	// 模拟替换中断：pythonw.exe 被删
+	if err := os.Remove(filepath.Join(root, "_internal", "runtime", "pythonw.exe")); err != nil {
+		t.Fatal(err)
+	}
+	journal := updateJournal{Version: "v9.9.9", Phase: "swapping", Backup: backup}
+	if err := writeJSONAtomic(journalPath(), journal); err != nil {
+		t.Fatal(err)
+	}
+	recoverInterruptedUpdate()
+	if err := validateProgramTree(root, appVersion); err != nil {
+		t.Fatalf("recovery failed: %v", err)
+	}
+	b, _ := os.ReadFile(filepath.Join(root, "knowledge", "keep.txt"))
+	if string(b) != "knowledge-keep" {
+		t.Fatal("knowledge damaged by recovery")
+	}
+}
