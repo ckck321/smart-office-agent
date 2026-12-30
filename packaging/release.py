@@ -6,7 +6,7 @@
   python3 packaging/release.py --skip-build # 只用现有两包生成校验/说明
 
 产物在 ~/workspace/your_files/release-vX.Y.Z/：
-  智能办公室Agent-Windows便携版.zip / 智能办公室Agent-源码.zip
+  智能办公室Agent-Windows便携版-vX.Y.Z.zip / 智能办公室Agent-源码-vX.Y.Z.zip
   SHA256SUMS.txt / RELEASE-NOTES.md
 把这几个文件上传到 GitHub Release（标签 vX.Y.Z）后，
 软件内「检查更新」即可发现并下载（说明里含 SHA256 供校验）。
@@ -25,8 +25,8 @@ sys.path.insert(0, str(ROOT))
 from app.version import APP_NAME, VERSION_LABEL  # noqa: E402
 
 YOUR_FILES = Path.home() / "workspace" / "your_files"
-PACKAGES = ("智能办公室Agent-Windows便携版.zip",
-            "智能办公室Agent-源码.zip")
+PACKAGES = (f"智能办公室Agent-Windows便携版-{VERSION_LABEL}.zip",
+            f"智能办公室Agent-源码-{VERSION_LABEL}.zip")
 
 
 def sha256(path: Path) -> str:
