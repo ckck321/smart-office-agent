@@ -309,7 +309,7 @@ class UpdaterV170Test(unittest.TestCase):
 
 class UiAndStartupV170Test(unittest.TestCase):
     def test_version_and_ui_fixes(self):
-        self.assertEqual(VERSION, "1.7.1")
+        self.assertEqual(VERSION, "1.7.2")
         js = (ROOT / "static/app.js").read_text()
         html = (ROOT / "static/index.html").read_text()
         css = (ROOT / "static/style.css").read_text()
