@@ -1,4 +1,4 @@
-"""GitHub Releases 全自动更新（v1.5.6）。
+"""GitHub Releases 全自动更新（v1.6.0 更新替换重构）。
 
 流程：自动更新默认开 -> 启动/定时后台检查 Releases -> 有新版自动
 下载便携包并校验 SHA256 -> 暂存 .update/ 写 update-pending.json ->
@@ -269,6 +269,8 @@ def status(data_root):
                 out[key] = json.loads(p.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 out[key] = {"error": "文件损坏"}
+    out["root"] = str(root)
+    out["summary"] = _status_summary(out)
     cache = Path(data_root) / "update_check.json"
     if cache.is_file():
         try:
@@ -278,6 +280,26 @@ def status(data_root):
         except (OSError, ValueError):
             pass
     return out
+
+
+def _status_summary(out):
+    """更新状态白话汇总（界面横幅/设置区共用）。"""
+    pending, result = out.get("pending"), out.get("last_result") or {}
+    if pending:
+        msg = f"新版 {pending.get('version','')} 已准备好，重启自动更新"
+        if pending.get("attempts"):
+            msg += f"（已重试 {pending['attempts']} 次）"
+        if result.get("message") and not result.get("ok"):
+            msg += "；上次未完成：" + str(result["message"])
+        return {"state": "pending", "message": msg}
+    if result and not result.get("ok"):
+        return {"state": result.get("state") or "failed",
+                "message": "更新未完成：" + str(
+                    result.get("message") or "原因不明，请点检查更新重试")}
+    if result and result.get("ok"):
+        return {"state": result.get("state") or "ok",
+                "message": str(result.get("message") or "更新完成")}
+    return {"state": "idle", "message": "暂无待更新版本"}
 
 
 def _download(asset, cfg, dest, opener=None):
@@ -343,6 +365,7 @@ def install_update(data_root, confirm=False, opener=None, root=None):
             "repo": cfg["repo"],
             "staged_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "preserve": sorted(PRESERVE_DIRS),
+            "attempts": 0, "last_error": "",
         }
         (root / "update-pending.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2),
@@ -515,8 +538,36 @@ def safe_extract(zip_path, dest):
     return dest
 
 
-def apply_package(zip_path, target_root, backup_root=None):
-    """把便携包应用到软件文件夹：备份程序、保留 data/knowledge、失败回滚。
+REQUIRED_PROGRAM_FILES = (
+    "智能办公室Agent.exe", "_internal/run.py",
+    "_internal/app/version.py", "_internal/app/server.py",
+    "_internal/runtime/pythonw.exe", "_internal/runtime/python312.dll",
+    "_internal/runtime/python312.zip", "_internal/static/index.html",
+)
+
+
+def validate_program_tree(root, expect_version=""):
+    """程序树完整性校验：缺关键文件拒绝替换，杜绝残缺程序。"""
+    root = Path(root)
+    for rel in REQUIRED_PROGRAM_FILES:
+        f = root / rel
+        if not f.is_file() or f.stat().st_size == 0:
+            raise ValidationError(f"程序不完整，缺 {rel}，已拒绝替换")
+    if expect_version:
+        text = (root / "_internal/app/version.py").read_text(
+            encoding="utf-8", errors="ignore")
+        m = re.search(r'^VERSION\s*=\s*"([^"]+)"', text, re.M)
+        got = m.group(1) if m else ""
+        if got != expect_version.lstrip("v"):
+            raise ValidationError(
+                f"更新包版本不一致：清单 {expect_version}，包内 {got}")
+    return True
+
+
+def apply_package(zip_path, target_root, backup_root=None,
+                  expect_version=""):
+    """把便携包应用到软件文件夹：先校验完整、备份程序、保留
+    data/knowledge、失败整批回滚并校验旧版完整。
 
     启动器（Go）在重启时做同样的事；此函数供开发环境与测试验证。
     """
@@ -527,37 +578,38 @@ def apply_package(zip_path, target_root, backup_root=None):
         target / ".update-backup" / stamp
     work = target / ".update" / f"extract-{stamp}"
     src = safe_extract(zip_path, work)
-    if not (src / "_internal").is_dir():
+    try:
+        validate_program_tree(src, expect_version)
+    except Exception:
         shutil.rmtree(work, ignore_errors=True)
-        raise ValidationError("更新包结构不对（缺 _internal），已拒绝")
-    moved = []  # (原路径, 备份路径)
+        raise
+    names = {"智能办公室Agent.exe", "_internal", "使用说明.txt"}
+    names |= {p.name for p in src.iterdir()
+              if p.name not in PRESERVE_DIRS
+              and not p.name.startswith(".update")}
+    moved = []
     try:
         backup.mkdir(parents=True, exist_ok=True)
-        for item in sorted(target.iterdir()):
-            if item.name in PRESERVE_DIRS or item.name.startswith(".update"):
-                continue
-            if item.name in ("update-pending.json", "update-result.json"):
-                continue
-            dst = backup / item.name
-            shutil.move(str(item), str(dst))
-            moved.append((item, dst))
-        for item in sorted(src.iterdir()):
-            if item.name in PRESERVE_DIRS:
-                continue  # 知识库/数据永不覆盖
-            dst = target / item.name
-            if dst.exists():
-                shutil.rmtree(dst) if dst.is_dir() else dst.unlink()
-            shutil.move(str(item), str(dst))
+        for name in sorted(names):
+            item = target / name
+            if item.exists():
+                dst = backup / name
+                shutil.move(str(item), str(dst))
+                moved.append((item, dst))
+        for name in sorted(names):
+            staged = src / name
+            if staged.exists():
+                shutil.move(str(staged), str(target / name))
+        validate_program_tree(target, expect_version)
     except Exception:
-        # 回滚：删掉已放入的新程序，恢复备份
-        for item in sorted(target.iterdir()):
-            if item.name in PRESERVE_DIRS or \
-                    item.name.startswith(".update"):
-                continue
-            shutil.rmtree(item) if item.is_dir() else item.unlink()
+        for name in sorted(names):
+            item = target / name
+            if item.exists():
+                shutil.rmtree(item) if item.is_dir() else item.unlink()
         for original, saved in moved:
             if saved.exists():
                 shutil.move(str(saved), str(original))
+        validate_program_tree(target)  # 回滚后旧版必须完整
         raise
     finally:
         shutil.rmtree(work, ignore_errors=True)
