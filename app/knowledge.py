@@ -55,6 +55,27 @@ SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv",
              "lib64", "opt", "boot", "lost+found"}
 CHUNK_CHARS = 900
 CHUNK_OVERLAP = 120
+# 智能排除（默认开，可关）：开发 SDK、依赖、缓存与构建产物通常
+# 是几万个系统资源小文件，吸收价值低且拖慢全盘扫描数十倍。
+SMART_SKIP_DIRS = {
+    "node_modules", ".gradle", ".cache", "cache", "caches",
+    "site-packages", "dist-packages", ".tox", ".pytest_cache",
+    ".mypy_cache", ".next", ".nuxt", ".turbo", "bower_components",
+    "Pods", "DerivedData", "build", "dist", "target", "out", "obj",
+    "coverage", "htmlcov", ".nyc_output",
+}
+# 仅当父目录表明是 Android SDK 时才排除的通用名，避免误伤用户资料。
+ANDROID_SDK_DIRS = {"platforms", "build-tools", "ndk", "system-images",
+                    "emulator", "cmdline-tools", "extras", "sources",
+                    "licenses", "skins", "patcher"}
+SMART_SKIP_PATH_MARKERS = (
+    ("android", "sdk"), ("android", "platforms"),
+    ("android", "build-tools"), ("android", "ndk"),
+    ("library", "developer"), ("xcode", "deriveddata"),
+)
+RESOURCE_DIR_RE = re.compile(
+    r"^(drawable|mipmap|values|layout|menu|anim|color|xml|raw|"
+    r"font|navigation|transition)(-|$)")
 
 _lock = threading.Lock()
 _scan_state = {"running": False, "paused": False, "cancelled": False,
@@ -63,7 +84,12 @@ _scan_state = {"running": False, "paused": False, "cancelled": False,
                "skipped_duplicate": 0, "failed": 0, "percent": 0,
                "elapsed_seconds": 0, "eta_seconds": None,
                "current": "", "failures": [], "result": None,
-               "started_at": "", "status": "idle", "mode": "manual"}
+               "started_at": "", "status": "idle", "mode": "manual",
+               "phase": "idle", "phase_label": "", "smart_exclude": True,
+               "smart_excluded_dirs": 0, "smart_excluded_examples": [],
+               "documents_total": 0, "images_total": 0,
+               "documents_done": 0, "images_done": 0,
+               "pending_ocr": 0, "resumed": False}
 _scan_control = {"pause": threading.Event(), "cancel": threading.Event()}
 _scan_thread = None
 _scheduler_thread = None
@@ -116,25 +142,53 @@ def get_absorb_settings(data_root):
         interval = max(60, int(rows.get("auto_interval_seconds", 1800)))
     except ValueError:
         interval = 1800
+    smart = rows.get("smart_exclude", "1") not in ("0", "false", "False")
     return {"mode": mode, "auto": mode == "auto",
             "auto_interval_seconds": interval,
+            "smart_exclude": smart,
+            "smart_exclude_label": "智能排除 SDK/缓存/依赖（默认开）",
             "ocr_available": ocr_available(),
             "ocr_hint": "" if ocr_available() else
-            "图片已入库存档并生成缩略图，文字待 OCR：到能力包库一键"
-            "安装「本地 OCR（RapidOCR）」后重新吸收即可识别文字"}
+            "图片先快速入库，文字待 OCR：到能力包库一键安装"
+            "「本地 OCR（RapidOCR）」后补识别，不阻塞吸收"}
 
 
 def _scan_snapshot():
     st = dict(_scan_state)
     if st.get("running") and st.get("_started_ts"):
-        elapsed = max(0.0, time.time() - st["_started_ts"])
+        paused_for = st.get("_paused_total", 0.0)
+        if st.get("paused") and st.get("_pause_started_ts"):
+            paused_for += time.time() - st["_pause_started_ts"]
+        elapsed = max(0.0, time.time() - st["_started_ts"] - paused_for)
         st["elapsed_seconds"] = round(elapsed, 1)
         done, total = st.get("done", 0), st.get("total", 0)
         st["percent"] = round(done / total * 100, 1) if total else 0
-        st["eta_seconds"] = (round(elapsed / done * (total - done), 1)
-                             if done and total > done else
-                             (0 if total and done >= total else None))
-    st.pop("_started_ts", None)
+        if total and done >= total:
+            st["eta_seconds"] = 0
+        elif done:
+            # 文档与图片速度差一个数量级：分开估。图片快速入库
+            # 尚无样本时按文档均速的 1/5 预估，避免 25 小时误报。
+            doc_done = st.get("_doc_timed", 0)
+            img_done = st.get("_img_timed", 0)
+            overall = elapsed / done
+            doc_rate = (st.get("_doc_seconds", 0.0) / doc_done
+                        if doc_done else overall)
+            img_rate = (st.get("_img_seconds", 0.0) / img_done
+                        if img_done else min(overall, doc_rate * 0.2))
+            rem_docs = max(0, st.get("documents_total", 0)
+                           - st.get("documents_done", 0))
+            rem_imgs = max(0, st.get("images_total", 0)
+                           - st.get("images_done", 0))
+            if rem_docs or rem_imgs:
+                st["eta_seconds"] = round(
+                    rem_docs * doc_rate + rem_imgs * img_rate, 1)
+            else:
+                st["eta_seconds"] = round(overall * (total - done), 1)
+        else:
+            st["eta_seconds"] = None
+    for key in list(st):
+        if key.startswith("_"):
+            st.pop(key, None)
     return st
 
 
@@ -142,9 +196,15 @@ def control_scan(action):
     """暂停/继续/取消正在进行的吸收。"""
     if action == "pause":
         _scan_control["pause"].set()
-        _scan_state.update(paused=True, status="paused")
+        _scan_state.update(paused=True, status="paused",
+                           _pause_started_ts=time.time())
     elif action == "resume":
         _scan_control["pause"].clear()
+        if _scan_state.get("_pause_started_ts"):
+            _scan_state["_paused_total"] = (
+                _scan_state.get("_paused_total", 0.0)
+                + time.time() - _scan_state["_pause_started_ts"])
+            _scan_state["_pause_started_ts"] = None
         _scan_state.update(paused=False, status="running")
     elif action == "cancel":
         _scan_control["cancel"].set()
@@ -176,14 +236,53 @@ def _is_excluded(path, data_root):
     return any(rp == r or r in rp.parents for r in _excluded_roots(data_root))
 
 
-def _iter_candidate_files(base, data_root):
-    """遍历授权范围：避开系统/临时/敏感目录、隐藏目录与软件自身。"""
+def _is_smart_excluded_dir(current, name):
+    """开发 SDK/依赖/缓存/构建产物目录识别（路径感知）。"""
+    low = name.lower()
+    parent = current.name.lower()
+    parts = [p.lower() for p in current.parts]
+    if low in SMART_SKIP_DIRS or low in SKIP_DIRS:
+        return True
+    if parent == "android" and low in ANDROID_SDK_DIRS:
+        return True
+    if low == "sdk" and ("android" in parts or parent in
+                         ("android", "appdata", "local")):
+        return True
+    # Android 资源目录：.../res/drawable-xhdpi、mipmap-xxhdpi 等
+    if parent == "res" and RESOURCE_DIR_RE.match(low):
+        return True
+    if low == "res" and any(p in ("platforms", "android-34",
+                                  "android-35", "android-33")
+                            or p.startswith("android-")
+                            for p in parts):
+        return True
+    joined = tuple(parts + [low])
+    return any(joined[i:i + len(marker)] == marker
+               for marker in SMART_SKIP_PATH_MARKERS
+               for i in range(len(joined) - len(marker) + 1))
+
+
+def _iter_candidate_files(base, data_root, smart_exclude=True,
+                          stats=None):
+    """遍历授权范围：避开系统/临时/敏感目录、隐藏目录与软件自身。
+
+    smart_exclude 默认开：额外整目录跳过 SDK/依赖/缓存/构建产物，
+    不逐个遍历其中几万个资源文件；stats 记录排除目录数与示例。"""
     base = Path(base)
     for dirpath, dirnames, filenames in os.walk(base):
         current = Path(dirpath)
         kept = []
         for d in dirnames:
             if d in SKIP_DIRS or d.startswith("."):
+                continue
+            if smart_exclude and _is_smart_excluded_dir(current, d):
+                if stats is not None:
+                    stats["smart_excluded_dirs"] = \
+                        stats.get("smart_excluded_dirs", 0) + 1
+                    examples = stats.setdefault(
+                        "smart_excluded_examples", [])
+                    if len(examples) < 8:
+                        examples.append(str(current / d))
                 continue
             full = current / d
             if full.is_symlink() or _is_excluded(full, data_root):
@@ -195,6 +294,8 @@ def _iter_candidate_files(base, data_root):
             continue
         for name in filenames:
             if name.startswith("."):
+                continue
+            if smart_exclude and name.lower().endswith(".9.png"):
                 continue
             p = current / name
             if p.suffix.lower() in SUPPORTED_EXTS and not p.is_symlink():
@@ -213,7 +314,13 @@ def preview_source(data_root, body):
     total = images = docs = 0
     total_bytes = 0
     sample = []
-    for f in _iter_candidate_files(p.resolve(), data_root):
+    smart = (body or {}).get("smart_exclude")
+    if smart is None:
+        smart = get_absorb_settings(data_root)["smart_exclude"]
+    stats = {}
+    for f in _iter_candidate_files(p.resolve(), data_root,
+                                   smart_exclude=bool(smart),
+                                   stats=stats):
         total += 1
         if f.suffix.lower() in IMAGE_EXTS:
             images += 1
@@ -228,10 +335,16 @@ def preview_source(data_root, body):
     return {"ok": True, "path": str(p.resolve()), "scope": scope,
             "total_files": total, "documents": docs, "images": images,
             "total_bytes": total_bytes, "sample": sample,
-            "excluded": "系统/临时/敏感目录（Windows、Program Files、"
-                        "AppData、Temp、.ssh 等）与软件自身目录自动避开",
-            "message": f"预计吸收 {total} 个文件（文档 {docs}、图片 "
-                       f"{images}），已在知识库的重复文件会自动跳过"}
+            "smart_exclude": bool(smart),
+            "smart_excluded_dirs": stats.get("smart_excluded_dirs", 0),
+            "smart_excluded_examples":
+                stats.get("smart_excluded_examples", []),
+            "excluded": "系统/临时/敏感目录与软件自身目录自动避开；"
+                        + ("智能排除已开：SDK/依赖/缓存/构建产物整目录"
+                           f"跳过 {stats.get('smart_excluded_dirs', 0)} 个"
+                           if smart else "智能排除已关"),
+            "message": f"预计吸收 {total} 个文件（文档 {docs} 优先、"
+                       f"图片 {images} 快速入库），重复文件自动跳过"}
 
 
 def knowledge_dir(data_root):
@@ -565,7 +678,8 @@ def _index_doc(conn, doc_id, text):
 
 def import_bytes(data_root, filename, data, category="未分类", tags="",
                  sensitive=False, source_path="", origin="import",
-                 mtime=0):
+                 mtime=0, defer_image=False, _conn=None, _root=None,
+                 _commit=True):
     name = Path(str(filename or "")).name.strip()
     if not name:
         raise ValidationError("导入文件缺少文件名")
@@ -581,7 +695,9 @@ def import_bytes(data_root, filename, data, category="未分类", tags="",
             f"文件过大（{len(data)//1024//1024}MB），单文件上限 50MB")
     sha = hashlib.sha256(data).hexdigest()
     with _lock:
-        conn, root = _db(data_root)
+        own_conn = _conn is None
+        conn, root = (_db(data_root) if own_conn
+                      else (_conn, _root or knowledge_dir(data_root)))
         try:
             dup = conn.execute(
                 "SELECT id,title FROM docs WHERE sha256=? AND "
@@ -594,11 +710,21 @@ def import_bytes(data_root, filename, data, category="未分类", tags="",
             stored_path = root / "files" / stored
             if not stored_path.exists():
                 stored_path.write_bytes(data)
-            text, note = extract_text(name, data, stored_path)
-            thumb_name = _make_thumbnail(root, stored_path, sha, ext)
             kind = "image" if ext in IMAGE_EXTS else "document"
+            if defer_image and kind == "image":
+                # 批量吸收：先快速入库，OCR/缩略图延后，不阻塞进度。
+                # 文件名/分类/标签先建索引，可立即检索。
+                text = " ".join(x for x in (
+                    Path(name).stem, category or "", tags or "",
+                    source_path) if x)
+                note = "图片已快速入库，OCR 与缩略图延后补处理"
+                thumb_name = ""
+                status = "pending_ocr"
+            else:
+                text, note = extract_text(name, data, stored_path)
+                thumb_name = _make_thumbnail(root, stored_path, sha, ext)
+                status = "indexed" if text.strip() else "no_text"
             doc_id = uuid.uuid4().hex[:16]
-            status = "indexed" if text.strip() else "no_text"
             conn.execute(
                 "INSERT INTO docs(id,title,source_name,source_path,"
                 "stored_name,category,tags,sensitive,sha256,size,mtime,"
@@ -610,7 +736,8 @@ def import_bytes(data_root, filename, data, category="未分类", tags="",
                  status, note, origin, _now(), _now(), thumb_name,
                  kind))
             _index_doc(conn, doc_id, text)
-            conn.commit()
+            if _commit:
+                conn.commit()
             return {"ok": True, "duplicate": False, "id": doc_id,
                     "title": Path(name).stem, "status": status,
                     "chunks": len(_chunks(text)), "note": note,
@@ -618,7 +745,46 @@ def import_bytes(data_root, filename, data, category="未分类", tags="",
                     "message": f"已吸收《{Path(name).stem}》"
                                f"（{len(_chunks(text))} 段）"}
         finally:
-            conn.close()
+            if own_conn:
+                conn.close()
+
+
+def process_pending_ocr(data_root, limit=200):
+    """补处理延后的图片 OCR/缩略图；未装 OCR 时如实返回待处理数。"""
+    conn, root = _db(data_root)
+    try:
+        rows = conn.execute(
+            "SELECT * FROM docs WHERE status='pending_ocr' "
+            "ORDER BY created_at LIMIT ?", (limit,)).fetchall()
+        if not ocr_available():
+            return {"ok": True, "processed": 0, "pending": len(rows),
+                    "message": "图片已入库待 OCR：安装 RapidOCR 后再补识别"}
+        done = 0
+        for row in rows:
+            stored = root / "files" / Path(row["stored_name"]).name
+            if not stored.is_file():
+                continue
+            text, note = _extract_image(stored)
+            thumb = _make_thumbnail(
+                root, stored, row["sha256"],
+                Path(row["source_name"]).suffix.lower())
+            meta = " ".join(x for x in (row["title"], row["category"],
+                                        row["tags"]) if x)
+            _index_doc(conn, row["id"], (meta + "\n" + text).strip())
+            conn.execute(
+                "UPDATE docs SET status=?,error=?,thumb_name=?,"
+                "updated_at=? WHERE id=?",
+                ("indexed" if text.strip() else "no_text", note, thumb,
+                 _now(), row["id"]))
+            done += 1
+        conn.commit()
+        pending = conn.execute(
+            "SELECT COUNT(*) FROM docs WHERE status='pending_ocr'"
+        ).fetchone()[0]
+        return {"ok": True, "processed": done, "pending": pending,
+                "message": f"已补 OCR {done} 张，仍待处理 {pending} 张"}
+    finally:
+        conn.close()
 
 
 def list_docs(data_root, q="", category="", limit=200):
@@ -647,6 +813,9 @@ def list_docs(data_root, q="", category="", limit=200):
             ).fetchone()[0],
             "images": conn.execute(
                 "SELECT COUNT(*) FROM docs WHERE kind='image'"
+            ).fetchone()[0],
+            "pending_ocr": conn.execute(
+                "SELECT COUNT(*) FROM docs WHERE status='pending_ocr'"
             ).fetchone()[0],
         }
         return {"docs": docs, "categories": cats, "stats": stats,
@@ -742,7 +911,7 @@ def search(data_root, query, limit=8, include_sensitive=True):
                 "d.source_name,d.sensitive,bm25(chunks_fts) AS score "
                 "FROM chunks_fts f JOIN chunks c ON c.id=f.chunk_id "
                 "JOIN docs d ON d.id=f.doc_id "
-                "WHERE chunks_fts MATCH ? AND d.status='indexed' "
+                "WHERE chunks_fts MATCH ? AND d.status IN ('indexed','pending_ocr') "
                 "ORDER BY score LIMIT ?", (fts_query, limit * 3)).fetchall()
             hits = [dict(r) for r in rows]
         except sqlite3.OperationalError:
@@ -753,7 +922,7 @@ def search(data_root, query, limit=8, include_sensitive=True):
                 "SELECT c.doc_id,c.id AS chunk_id,c.text,d.title,"
                 "d.category,d.source_name,d.sensitive,0 AS score "
                 "FROM chunks c JOIN docs d ON d.id=c.doc_id "
-                "WHERE c.text LIKE ? AND d.status='indexed' LIMIT ?",
+                "WHERE c.text LIKE ? AND d.status IN ('indexed','pending_ocr') LIMIT ?",
                 (like, limit * 3)).fetchall()
             hits = [dict(r) for r in rows]
         # 元数据命中：图片待 OCR 也可按文件名/标签/分类检索
@@ -885,6 +1054,64 @@ def delete_source(data_root, source_id):
     return {"ok": True, "message": "已取消该范围授权（已吸收资料保留）"}
 
 
+def _persist_scan_job(data_root, status=None, conn=None):
+    """持久化未完成吸收，更新/重启后自动续吸（增量去重不重复）。"""
+    try:
+        own = conn is None
+        if own:
+            conn, _ = _db(data_root)
+        try:
+            job = {k: _scan_state.get(k) for k in (
+                "source_id", "total", "done", "added", "updated",
+                "skipped", "skipped_duplicate", "failed", "mode",
+                "started_at", "smart_excluded_dirs")}
+            job["status"] = status or _scan_state.get("status", "")
+            job["updated_at"] = _now()
+            conn.execute(
+                "INSERT INTO kb_settings(key,value) VALUES('scan_job',?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (json.dumps(job, ensure_ascii=False),))
+            conn.commit()
+        finally:
+            if own:
+                conn.close()
+    except Exception:  # noqa: BLE001 持久化失败不中断吸收
+        pass
+
+
+def _load_scan_job(data_root):
+    try:
+        conn, _ = _db(data_root)
+        try:
+            row = conn.execute(
+                "SELECT value FROM kb_settings WHERE key='scan_job'"
+            ).fetchone()
+            return json.loads(row[0]) if row else None
+        finally:
+            conn.close()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def resume_incomplete_scan(data_root):
+    """启动时续吸上次未完成任务（暂停/被更新重启打断均续）。"""
+    job = _load_scan_job(data_root)
+    if not job or job.get("status") not in (
+            "running", "paused", "counting", "cancelling"):
+        return {"ok": True, "started": False, "message": "无未完成吸收"}
+    if job.get("status") == "cancelling":
+        return {"ok": True, "started": False,
+                "message": "上次吸收已取消，不自动续吸"}
+    source_id = job.get("source_id") or ""
+    if not source_id:
+        return {"ok": True, "started": False, "message": "无续吸范围"}
+    result = scan_source_async(data_root, source_id, mode="resume")
+    if result.get("started"):
+        _scan_state["resumed"] = True
+        result["message"] = "检测到上次未完成吸收，已自动续吸（不重复）"
+    return result
+
+
 def scan_source(data_root, source_id, mode="manual"):
     """增量吸收一个授权范围（同步执行，进度写 _scan_state）。
 
@@ -908,23 +1135,63 @@ def scan_source(data_root, source_id, mode="manual"):
         raise ValidationError(f"授权范围不可访问：{src['path']}")
     _scan_control["cancel"].clear()
     _scan_control["pause"].clear()
+    smart = get_absorb_settings(data_root)["smart_exclude"]
     _scan_state.update(running=True, paused=False, cancelled=False,
                        source_id=source_id, total=0, done=0, scanned=0,
                        added=0, updated=0, skipped=0,
                        skipped_duplicate=0, failed=0, percent=0,
                        elapsed_seconds=0, eta_seconds=None, current="",
                        failures=[], result=None, started_at=_now(),
-                       status="counting", mode=mode,
-                       _started_ts=time.time())
-    files = list(_iter_candidate_files(base, data_root))
-    _scan_state.update(total=len(files), status="running")
-    added = updated = skipped = skipped_dup = 0
+                       status="counting", mode=mode, phase="counting",
+                       phase_label="正在统计（智能排除 SDK/缓存/依赖）"
+                       if smart else "正在统计",
+                       smart_exclude=smart, smart_excluded_dirs=0,
+                       smart_excluded_examples=[], documents_total=0,
+                       images_total=0, documents_done=0, images_done=0,
+                       pending_ocr=0, resumed=(mode == "resume"),
+                       _started_ts=time.time(), _paused_total=0.0,
+                       _pause_started_ts=None, _doc_timed=0,
+                       _img_timed=0, _doc_seconds=0.0, _img_seconds=0.0)
+    _persist_scan_job(data_root, status="counting")
+    stats = {}
+    candidates = list(_iter_candidate_files(
+        base, data_root, smart_exclude=smart, stats=stats))
+    # 文档优先、图片快速入库在后；同类小文件先行，进度更早可见。
+    def _sort_key(path):
+        try:
+            size = path.stat().st_size
+        except OSError:
+            size = 0
+        return (1 if path.suffix.lower() in IMAGE_EXTS else 0, size,
+                str(path))
+    files = sorted(candidates, key=_sort_key)
+    docs_total = sum(1 for f in files
+                     if f.suffix.lower() not in IMAGE_EXTS)
+    _scan_state.update(
+        total=len(files), status="running", phase="documents",
+        phase_label="文档优先吸收",
+        documents_total=docs_total,
+        images_total=len(files) - docs_total,
+        smart_excluded_dirs=stats.get("smart_excluded_dirs", 0),
+        smart_excluded_examples=stats.get(
+            "smart_excluded_examples", []))
+    _persist_scan_job(data_root, status="running")
+    added = updated = skipped = skipped_dup = pending_ocr = 0
+    batch_conn, batch_root = _db(data_root)
+    try:
+        batch_conn.execute("PRAGMA journal_mode=WAL")
+        batch_conn.execute("PRAGMA synchronous=NORMAL")
+    except Exception:
+        pass
     seen_paths = set()
     cancelled = False
     try:
         for p in files:
             while _scan_control["pause"].is_set() and \
                     not _scan_control["cancel"].is_set():
+                if _scan_state.get("status") != "paused":
+                    batch_conn.commit()
+                    _persist_scan_job(data_root, status="paused", conn=batch_conn)
                 _scan_state.update(paused=True, status="paused")
                 time.sleep(0.2)
             if _scan_control["cancel"].is_set():
@@ -933,6 +1200,12 @@ def scan_source(data_root, source_id, mode="manual"):
             _scan_state.update(paused=False, status="running",
                                current=str(p))
             seen_paths.add(str(p))
+            is_image = p.suffix.lower() in IMAGE_EXTS
+            _scan_state.update(
+                phase="images" if is_image else "documents",
+                phase_label="图片快速入库（OCR 延后）" if is_image
+                else "文档优先吸收")
+            _file_started = time.time()
             try:
                 st = p.stat()
                 old = known.get(str(p))
@@ -948,29 +1221,31 @@ def scan_source(data_root, source_id, mode="manual"):
                     # 已吸收过（内容相同）不再搜集；同路径仅刷新 mtime
                     skipped_dup += 1
                     if old and old["sha256"] == sha:
-                        with _lock:
-                            conn, _ = _db(data_root)
-                            try:
-                                conn.execute(
-                                    "UPDATE docs SET mtime=?,size=? "
-                                    "WHERE id=?",
-                                    (st.st_mtime, st.st_size, old["id"]))
-                                conn.commit()
-                            finally:
-                                conn.close()
+                        batch_conn.execute(
+                            "UPDATE docs SET mtime=?,size=? WHERE id=?",
+                            (st.st_mtime, st.st_size, old["id"]))
                     continue
                 if old:
-                    delete_doc(data_root, old["id"])
+                    batch_conn.execute(
+                        "DELETE FROM chunks WHERE doc_id=?", (old["id"],))
+                    batch_conn.execute(
+                        "DELETE FROM chunks_fts WHERE doc_id=?",
+                        (old["id"],))
+                    batch_conn.execute(
+                        "DELETE FROM docs WHERE id=?", (old["id"],))
                     known_hashes.discard(old["sha256"])
                 result = import_bytes(
                     data_root, p.name, data, category=src["category"],
                     tags=src["tags"], sensitive=bool(src["sensitive"]),
                     source_path=str(p), origin="watch",
-                    mtime=st.st_mtime)
+                    mtime=st.st_mtime, defer_image=True,
+                    _conn=batch_conn, _root=batch_root, _commit=False)
                 if result.get("duplicate"):
                     skipped_dup += 1
                 else:
                     known_hashes.add(sha)
+                    if result.get("status") == "pending_ocr":
+                        pending_ocr += 1
                     if old:
                         updated += 1
                     else:
@@ -981,60 +1256,81 @@ def scan_source(data_root, source_id, mode="manual"):
             finally:
                 _scan_state["done"] += 1
                 _scan_state["scanned"] = _scan_state["done"]
+                took = max(0.0, time.time() - _file_started)
+                if is_image:
+                    _scan_state["images_done"] += 1
+                    _scan_state["_img_timed"] += 1
+                    _scan_state["_img_seconds"] += took
+                else:
+                    _scan_state["documents_done"] += 1
+                    _scan_state["_doc_timed"] += 1
+                    _scan_state["_doc_seconds"] += took
                 _scan_state.update(added=added, updated=updated,
                                    skipped=skipped,
                                    skipped_duplicate=skipped_dup,
+                                   pending_ocr=pending_ocr,
                                    failed=len(_scan_state["failures"]))
                 snap = _scan_snapshot()
                 _scan_state.update(percent=snap["percent"],
                                    elapsed_seconds=snap["elapsed_seconds"],
                                    eta_seconds=snap["eta_seconds"])
+                if _scan_state["done"] % 200 == 0:
+                    batch_conn.commit()
+                    _persist_scan_job(
+                        data_root,
+                        status="paused" if _scan_state.get("paused")
+                        else "running", conn=batch_conn)
+        batch_conn.commit()
         missing = 0
         if not cancelled:
-            with _lock:
-                conn, _ = _db(data_root)
-                try:
-                    for path, doc in known.items():
-                        if path.startswith(str(base)) and \
-                                path not in seen_paths and \
-                                doc["status"] != "missing":
-                            conn.execute(
-                                "UPDATE docs SET status='missing',"
-                                "updated_at=? WHERE id=?",
-                                (_now(), doc["id"]))
-                            conn.execute(
-                                "DELETE FROM chunks_fts WHERE doc_id=?",
-                                (doc["id"],))
-                            missing += 1
-                    conn.commit()
-                finally:
-                    conn.close()
+            for path, doc in known.items():
+                if path.startswith(str(base)) and \
+                        path not in seen_paths and \
+                        doc["status"] != "missing":
+                    batch_conn.execute(
+                        "UPDATE docs SET status='missing',"
+                        "updated_at=? WHERE id=?", (_now(), doc["id"]))
+                    batch_conn.execute(
+                        "DELETE FROM chunks_fts WHERE doc_id=?",
+                        (doc["id"],))
+                    missing += 1
+            batch_conn.commit()
         result = (f"新增 {added}、更新 {updated}、未变跳过 {skipped}、"
-                  f"重复跳过 {skipped_dup}、源文件已消失 {missing}、"
+                  f"重复跳过 {skipped_dup}、智能排除目录 "
+                  f"{_scan_state.get('smart_excluded_dirs', 0)}、"
+                  f"图片待 OCR {pending_ocr}、源文件已消失 {missing}、"
                   f"失败 {len(_scan_state['failures'])}"
                   + ("（已取消）" if cancelled else ""))
-        with _lock:
-            conn, _ = _db(data_root)
-            try:
-                conn.execute(
-                    "UPDATE sources SET last_scan=?,last_result=? WHERE id=?",
-                    (_now(), result, source_id))
-                conn.commit()
-            finally:
-                conn.close()
+        batch_conn.execute(
+            "UPDATE sources SET last_scan=?,last_result=? WHERE id=?",
+            (_now(), result, source_id))
+        batch_conn.commit()
         _scan_state["result"] = result
         return {"ok": True, "added": added, "updated": updated,
                 "skipped": skipped, "skipped_duplicate": skipped_dup,
                 "missing": missing, "cancelled": cancelled,
+                "pending_ocr": pending_ocr,
+                "smart_excluded_dirs":
+                    _scan_state.get("smart_excluded_dirs", 0),
                 "total": len(files),
                 "failures": _scan_state["failures"], "message": result,
                 "scan": _scan_snapshot()}
     finally:
+        try:
+            batch_conn.commit()
+            batch_conn.close()
+        except Exception:
+            pass
         _scan_state.update(running=False, paused=False, current="",
                            status="cancelled" if cancelled else "done",
+                           phase="done",
+                           phase_label="吸收完成" if not cancelled
+                           else "已取消",
                            percent=100 if not cancelled else
                            _scan_state.get("percent", 0),
                            eta_seconds=0 if not cancelled else None)
+        _persist_scan_job(data_root,
+                          status="cancelled" if cancelled else "done")
 
 
 def scan_source_async(data_root, source_id, mode="manual"):
@@ -1103,7 +1399,11 @@ def set_absorb_mode(data_root, body):
     """手动/自动开关：默认手动；打开自动才启动搜集，关掉立即停。"""
     global _scheduler_thread
     body = body or {}
-    mode = str(body.get("mode") or ("auto" if body.get("auto") else "manual"))
+    if body.get("mode") is None and body.get("auto") is None:
+        mode = get_absorb_settings(data_root)["mode"]
+    else:
+        mode = str(body.get("mode") or
+                   ("auto" if body.get("auto") else "manual"))
     if mode not in ("manual", "auto"):
         raise ValidationError("mode 只能是 manual（手动，默认）或 auto（自动）")
     interval = body.get("auto_interval_seconds")
@@ -1114,6 +1414,12 @@ def set_absorb_mode(data_root, body):
                 "INSERT INTO kb_settings(key,value) VALUES('absorb_mode',?) "
                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (mode,))
+            if body.get("smart_exclude") is not None:
+                conn.execute(
+                    "INSERT INTO kb_settings(key,value) "
+                    "VALUES('smart_exclude',?) ON CONFLICT(key) "
+                    "DO UPDATE SET value=excluded.value",
+                    ("1" if body.get("smart_exclude") else "0",))
             if interval is not None:
                 conn.execute(
                     "INSERT INTO kb_settings(key,value) "
@@ -1132,6 +1438,7 @@ def set_absorb_mode(data_root, body):
             _scheduler_thread.start()
         started = scan_all_async(data_root)
         return {"ok": True, "mode": "auto", "auto": True,
+                "smart_exclude": get_absorb_settings(data_root)["smart_exclude"],
                 "message": "已打开自动吸收：立即搜集一次，之后定时增量"
                            "搜集；已吸收的重复文件自动跳过",
                 "scan_started": started.get("started", False)}
@@ -1139,6 +1446,7 @@ def set_absorb_mode(data_root, body):
     if _scan_state.get("running") and _scan_state.get("mode") == "auto":
         control_scan("cancel")
     return {"ok": True, "mode": "manual", "auto": False,
+            "smart_exclude": get_absorb_settings(data_root)["smart_exclude"],
             "message": "已切回手动吸收（默认）：不会自动搜集，"
                        "只有点「立即吸收」才扫描"}
 
