@@ -16,7 +16,7 @@
 #define MyAppName "智能办公室 Agent"
 #define MyAppNameEn "MultiLineAgent"
 ; 版本与 app/version.py（单一来源）保持一致，tests/test_theme_version.py 校验
-#define MyAppVersion "1.7.0"
+#define MyAppVersion "1.7.1"
 #define MyAppPublisher "智能办公室 Agent"
 #define MyAppExeName "智能办公室Agent.exe"
 ; 构建产物目录（相对本脚本所在 packaging/ 的上一级项目根）
