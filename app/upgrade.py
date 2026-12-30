@@ -117,7 +117,7 @@ def inspect_db(path, marker_table=None):
 def _sqlite_backup(src_path, dest_path):
     dest_path = Path(dest_path)
     _mkdir_private(dest_path.parent)
-    src = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True)
+    src = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True, timeout=30)
     try:
         dst = sqlite3.connect(str(dest_path))
         try:
