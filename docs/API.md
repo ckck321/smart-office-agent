@@ -19,7 +19,7 @@
 ## 设置向导门禁（无降级模式）
 
 - GET /api/version → `{name, version, version_label, data_dir}`
-  （版本单一来源 `app/version.py`，当前 v1.7.0；界面侧栏底部、
+  （版本单一来源 `app/version.py`，当前 v1.7.1；界面侧栏底部、
   设置页「关于」与窗口标题均以此显示）。
 - GET /api/setup/status → `{ready, data_dir, version, app:{name, version,
   version_label, data_dir}, sandbox, theme, upgrade, checks: [{id, name, ok, detail, fix}]}`
@@ -380,6 +380,16 @@
 - POST /api/update/restart → 写重启请求，桌面启动器关窗重启
   并自动应用已暂存新版。
 
+
+## v1.7.1 新增/变更
+- POST /api/model-pool/entries 保存后自动连通性检测，响应带
+  `connectivity_result{ok,detail,synced_lines,corrected_model}`；
+  检测通过自动同步到线，失败保留已保存条目并标原因。
+- POST /api/model-pool/entries/{id}/test-connectivity 一键检测
+  已保存 API；条目带 connectivity_status/label/detail/checked_at
+  （saved_untested/failed/ok/expired）。
+- GET /api/setup/status 的 model_api 检查识别模型池状态，
+  未检测/失败时带 action 一键检测；建线自动带入已检测通过的池 API。
 
 ## v1.7.0 新增/变更
 - POST /api/update/hot-apply：TierA 热升级请求（窗口不关，启动器
