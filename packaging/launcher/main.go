@@ -47,7 +47,19 @@ import (
 const (
 	appName     = "智能办公室 Agent"
 	defaultPort = 8765
+	// v1.6.5：后端迁移/锁等待可能超过旧 30 秒，等待延长到 120 秒
+	backendReadyTimeout = 120 * time.Second
 )
+
+// onBackendProgress 启动进度回调（窗口加载页显示），可为 nil。
+var onBackendProgress func(string)
+
+func backendProgress(msg string) {
+	logLine("启动进度：%s", msg)
+	if onBackendProgress != nil {
+		onBackendProgress(msg)
+	}
+}
 
 // 窗口标题带版本号（appVersion 见 version.go，源头 app/version.py）。
 var title = "智能办公室 Agent v" + appVersion
@@ -456,7 +468,7 @@ p{color:#9ca3af;font-size:14px;margin:0}
 <div class="logo">智能办公室 <span>Agent</span></div>
 <p style="margin-top:10px">v` + appVersion + `</p>
 <div class="bar"><i></i></div>
-<p>正在启动本地服务，请稍候…</p>
+<p id="status">正在启动本地服务，请稍候…（最多等待 120 秒）</p>
 </body></html>`
 
 func errorHTML(msg string) string {
@@ -563,7 +575,15 @@ func startBackend(internal, pythonw, runPy string) (*backend, error) {
 				defaultPort)
 		}
 		if !stopRecorded() {
-			logLine("旧服务进程身份不可确认，不误杀，改用其他端口启动")
+			// v1.6.5：8765 残留占用清理——同路径残留 pythonw
+			// 精确核对后结束，释放端口与数据库锁；仍占用才换端口
+			killResidualBackends()
+			for i := 0; i < 20 && !portFree(defaultPort); i++ {
+				time.Sleep(250 * time.Millisecond)
+			}
+			if !portFree(defaultPort) {
+				logLine("旧服务进程身份不可确认，不误杀，改用其他端口启动")
+			}
 		} else {
 			for i := 0; i < 20 && !portFree(defaultPort); i++ {
 				time.Sleep(250 * time.Millisecond)
@@ -631,7 +651,9 @@ func startBackend(internal, pythonw, runPy string) (*backend, error) {
 		b := &backend{cmd: cmd, exited: exited, port: port,
 			secret: secret, code: code}
 		// 等待就绪并校验版本一致（防端口竞态下连到别人的服务）
-		deadline := time.Now().Add(30 * time.Second)
+		deadline := time.Now().Add(backendReadyTimeout)
+		startedAt := time.Now()
+		lastProgress := time.Time{}
 		ready := false
 		for time.Now().Before(deadline) {
 			if version, isApp := probeVersion(port); isApp {
@@ -642,6 +664,12 @@ func startBackend(internal, pythonw, runPy string) (*backend, error) {
 						port, version, appVersion)
 				}
 				break
+			}
+			if time.Since(lastProgress) >= 5*time.Second {
+				lastProgress = time.Now()
+				backendProgress(fmt.Sprintf(
+					"正在启动本地服务… 已等待 %d 秒（最多 120 秒，数据库迁移/锁释放需要时间，请勿关闭）",
+					int(time.Since(startedAt).Seconds())))
 			}
 			select {
 			case err := <-exited:
@@ -655,7 +683,7 @@ func startBackend(internal, pythonw, runPy string) (*backend, error) {
 		if !ready {
 			killTree(cmd.Process.Pid)
 			if lastErr == nil {
-				lastErr = fmt.Errorf("服务 30 秒内未就绪（端口 %d）", port)
+				lastErr = fmt.Errorf("服务 120 秒内未就绪（端口 %d）", port)
 			}
 			continue
 		}
@@ -727,14 +755,8 @@ func main() {
 	logPath := filepath.Join(appDataDir(), "logs", "launcher.log")
 
 	_ = logPath
-	b, err := startBackend(internal, pythonw, runPy)
-	if err != nil {
-		startupFailure(err.Error())
-		return
-	}
-	defer b.stop() // 关窗口/回退窗口关闭后停止后端；崩溃时 Job Object 兜底
-
-	// 独立桌面窗口（WebView2 真壳，无地址栏、无浏览器标签）。
+	// v1.6.5：窗口先打开显示启动进度，后端后台启动（最多等 120 秒），
+	// 不再双击后长时间无窗口、30 秒超时误报失败。
 	w := webview2.NewWithOptions(webview2.WebViewOptions{
 		Debug:    false,
 		DataPath: filepath.Join(appDataDir(), "webview2"),
@@ -742,12 +764,17 @@ func main() {
 			Title:  title,
 			Width:  1440,
 			Height: 900,
-			IconId: 1, // rsrc 嵌入的 app.ico 资源 ID
+			IconId: 1,
 			Center: true,
 		},
 	})
 	if w == nil {
-		// 缺 WebView2 运行时：Edge --app 独立窗口回退，绑定生命周期。
+		b, err := startBackend(internal, pythonw, runPy)
+		if err != nil {
+			startupFailure(err.Error())
+			return
+		}
+		defer b.stop()
 		if !edgeAppFallback(b.bootstrapURL()) {
 			msgBox("本机缺少 WebView2 运行时，已用默认浏览器打开。\n"+
 				"安装微软 WebView2 运行时后即可使用独立桌面窗口。\n"+
@@ -759,17 +786,17 @@ func main() {
 		return
 	}
 	defer w.Destroy()
-	// 全自动更新一键重启：后端写 update-restart-request.json 后，
-	// 壳监视到即关窗、停后端、重新启动 exe（启动时 applyPendingUpdate
-	// 自动完成替换，保留 data/knowledge，失败回滚）。
+	var backendPtr atomic.Pointer[backend]
+	onBackendProgress = func(msg string) {
+		w.Dispatch(func() {
+			w.Eval("var e=document.getElementById('status');if(e)e.textContent=" +
+				strconv.Quote(msg))
+		})
+	}
 	go func() {
 		for {
 			time.Sleep(400 * time.Millisecond)
 			if consumeRestartRequest() {
-				// 关键：go-webview2 的 Terminate() 是 PostQuitMessage，
-				// 只投递到调用线程；在监视线程直接调用主窗口收不到，
-				// 表现为点「立即重启更新」没反应。必须 Dispatch 到
-				// 主线程执行，WM_QUIT 才会结束 w.Run()。
 				w.Dispatch(func() { w.Terminate() })
 				return
 			}
@@ -777,13 +804,30 @@ func main() {
 	}()
 	w.SetSize(1024, 640, webview2.HintMin)
 	w.Navigate("data:text/html;charset=utf-8," + url.PathEscape(loadingHTML))
-	// 后端已就绪且秘密换会话验证通过，首跳一次性引导地址换 cookie。
 	go func() {
+		b, err := startBackend(internal, pythonw, runPy)
+		if err != nil {
+			logLine("启动失败:%s", err.Error())
+			w.Dispatch(func() {
+				w.Navigate("data:text/html;charset=utf-8," +
+					url.PathEscape(errorHTML(
+						"启动失败："+err.Error()+
+						"<br>日志："+logFilePath()+
+						"<br>关闭窗口后重新双击可重试；仍不行运行 _internal 里的一键修复。")))
+			})
+			return
+		}
+		backendPtr.Store(b)
 		time.Sleep(350 * time.Millisecond)
 		w.Dispatch(func() { w.Navigate(b.bootstrapURL()) })
 	}()
-	w.Run() // 关闭窗口后返回，defer 停止后端
-	if restartForUpdate.Load() {
-		relaunchForUpdate(b)
+	w.Run()
+	if b := backendPtr.Load(); b != nil {
+		if restartForUpdate.Load() {
+			relaunchForUpdate(b)
+		} else {
+			b.stop()
+		}
 	}
+
 }
