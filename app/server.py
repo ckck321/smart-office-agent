@@ -2064,6 +2064,17 @@ def make_handler(app):
                 self._send_json(409, {"error": str(e), "approval": e.approval})
             except KeyError as e:
                 self._send_json(404, {"error": str(e).strip("'")})
+            except knowledge_mod.KnowledgeUnavailableError as e:
+                self._send_json(503, {"error": str(e),
+                                      "repair_available": True})
+            except sqlite3.OperationalError as e:
+                locked = "lock" in str(e).lower() or "busy" in str(e).lower()
+                self._send_json(503, {"error": (
+                    "数据库正忙（可能正在吸收资料），资料没有丢失，"
+                    "请稍等后重新加载，或重启软件后再试。" if locked else
+                    "数据库暂时无法读取，资料没有丢失，"
+                    "请点一键修复或重启软件后再试。"),
+                    "repair_available": True})
             except sqlite3.IntegrityError:
                 self._send_json(409, {"error": "数据冲突（重复 id 或唯一约束），请修改后重试"})
             except (ValidationError, ConflictError, PermissionDeniedError,
@@ -2458,6 +2469,8 @@ def make_handler(app):
                 return 200, knowledge_mod.list_docs(
                     store.root, (query.get("q") or [""])[0],
                     (query.get("category") or [""])[0])
+            if seg == ["api", "knowledge", "repair"] and method == "POST":
+                return 200, knowledge_mod.repair_knowledge(store.root)
             if seg == ["api", "knowledge", "search"] and method == "GET":
                 return 200, knowledge_mod.search(
                     store.root, (query.get("q") or [""])[0])
