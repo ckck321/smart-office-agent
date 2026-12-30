@@ -18,6 +18,12 @@ def make_portable_zip(path, version="9.9.9"):
         z.writestr(f"{root}/使用说明.txt", f"v{version}")
         z.writestr(f"{root}/_internal/app/version.py",
                    f'VERSION = "{version}"')
+        for rel in ("_internal/run.py", "_internal/app/server.py",
+                    "_internal/runtime/pythonw.exe",
+                    "_internal/runtime/python312.dll",
+                    "_internal/runtime/python312.zip",
+                    "_internal/static/index.html"):
+            z.writestr(f"{root}/{rel}", b"x")
         z.writestr(f"{root}/knowledge/知识库说明.txt", "新说明")
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
@@ -114,7 +120,9 @@ class GithubUpdateTest(unittest.TestCase):
         soft = self.root / "soft3"
         (soft / "data").mkdir(parents=True)
         (soft / "knowledge").mkdir()
-        (soft / "_internal").mkdir()
+        for rel in updater.REQUIRED_PROGRAM_FILES:
+            f = soft / rel; f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(b"old")
         (soft / "data" / "keep.txt").write_text("我的数据")
         (soft / "knowledge" / "keep.txt").write_text("我的知识")
         (soft / "智能办公室Agent.exe").write_bytes(b"old-exe")
