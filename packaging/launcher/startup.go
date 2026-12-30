@@ -393,7 +393,11 @@ func repairAndRelaunch() {
 	if err := cmd.Start(); err != nil {
 		msgBox(fmt.Sprintf("修复完成但重开失败:%v\n请双击软件图标打开。\n日志:%s",
 			err, logFilePath()), 0x30)
+		return
 	}
+	// v1.6.6：旧进程必须退出，否则新进程单实例检查只会唤醒旧的
+	// 启动/错误窗口，一键修复看起来毫无反应。
+	os.Exit(0)
 }
 
 // runRepairMode --repair 入口(_internal/一键修复.vbs 调用):
