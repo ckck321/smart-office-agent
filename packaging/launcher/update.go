@@ -523,7 +523,7 @@ func applyPendingUpdate() bool {
 		_ = os.Remove(manifestPath)
 		return false
 	}
-	if !semverGreater(m.Version, appVersion) {
+	if !semverGreater(m.Version, effectiveVersion()) {
 		_ = os.Remove(manifestPath)
 		writeUpdateResult("already_current", true, false, m.Version,
 			"已是 "+m.Version+"，无需更新", "", m.Attempts)
@@ -703,7 +703,7 @@ func applyHotUpdate() (bool, error) {
 	if m.Tier != "A" {
 		return false, fmt.Errorf("这一版含桌面程序变更，不能热升级，请重启更新")
 	}
-	if !semverGreater(m.Version, appVersion) {
+	if !semverGreater(m.Version, effectiveVersion()) {
 		_ = os.Remove(manifestPath)
 		return false, fmt.Errorf("已是 %s，无需更新", m.Version)
 	}
