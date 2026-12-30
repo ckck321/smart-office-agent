@@ -128,6 +128,10 @@ def _make_thumbnail(root, stored_path, sha, ext):
 
 
 def get_absorb_settings(data_root):
+    return _retry_locked(lambda: _get_absorb_settings(data_root))
+
+
+def _get_absorb_settings(data_root):
     """吸收方式：默认手动（auto 关）。手动模式绝不自动搜集。"""
     conn, _ = _db(data_root)
     try:
@@ -448,6 +452,74 @@ def _rebuild_chunks_from_stored(conn, root):
     return rebuilt_docs, rebuilt_chunks
 
 
+class KnowledgeUnavailableError(RuntimeError):
+    """知识库暂时不可用（白话提示，界面可一键修复）。"""
+    status_code = 503
+
+
+def _is_locked_error(exc):
+    msg = str(exc).lower()
+    return isinstance(exc, sqlite3.OperationalError) and (
+        "locked" in msg or "busy" in msg)
+
+
+def _retry_locked(fn, attempts=4):
+    """吸收写入与界面读取并发时自动重试，不把锁冲突抛给用户。"""
+    delay = 0.2
+    for i in range(attempts):
+        try:
+            return fn()
+        except sqlite3.OperationalError as e:
+            if not _is_locked_error(e):
+                raise KnowledgeUnavailableError(
+                    "知识库索引暂时无法读取，资料没有丢失。"
+                    "请点「一键修复知识库」，或重启软件后再试。") from e
+            if i == attempts - 1:
+                raise KnowledgeUnavailableError(
+                    "知识库正忙（可能正在吸收资料），资料没有丢失。"
+                    "请稍等后点「重新加载」，仍不行点「一键修复知识库」。") from e
+            time.sleep(delay)
+            delay = min(delay * 2, 2.0)
+
+
+def _connect_db(db_path, timeout=3.0):
+    """统一连接：长 busy_timeout + WAL（移动硬盘不支持时自动回退）。
+
+    旧版每次读接口都执行建表 DDL 并 commit，吸收批量事务持有写锁时
+    读接口直接 database is locked（OperationalError）。WAL 让读写
+    并发，busy_timeout 让短暂锁冲突自动等待而非报错。"""
+    conn = sqlite3.connect(str(db_path), timeout=timeout)
+    conn.row_factory = sqlite3.Row
+    conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
+    try:
+        mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+        if mode and str(mode[0]).lower() == "wal":
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA wal_autocheckpoint=1000")
+    except sqlite3.Error:
+        pass  # exFAT/特殊移动介质不支持 WAL 时靠 busy_timeout+重试
+    conn.execute("PRAGMA temp_store=MEMORY")
+    return conn
+
+
+def _schema_current(conn):
+    try:
+        if conn.execute("PRAGMA user_version").fetchone()[0] < \
+                KNOWLEDGE_SCHEMA_VERSION:
+            return False
+        tables = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type IN ('table','view')")}
+        if not {"docs", "chunks", "chunks_fts", "sources",
+                "kb_settings"} <= tables:
+            return False
+        doc_cols = {r[1] for r in conn.execute("PRAGMA table_info(docs)")}
+        src_cols = {r[1] for r in conn.execute(
+            "PRAGMA table_info(sources)")}
+        return {"thumb_name", "kind"} <= doc_cols and "scope" in src_cols
+    except sqlite3.Error:
+        return False
+
+
 def migrate_knowledge(data_root, backup_already=False, from_version=""):
     """知识库增量迁移：旧索引直接沿用，绝不重新吸收。
 
@@ -471,8 +543,7 @@ def migrate_knowledge(data_root, backup_already=False, from_version=""):
             from_version=from_version, reason="knowledge-upgrade")
     index_action = "沿用已有索引，未重新吸收"
     try:
-        conn = sqlite3.connect(str(db_path))
-        conn.row_factory = sqlite3.Row
+        conn = _connect_db(db_path)
         try:
             _ensure_kb_schema(conn)
             counts = _kb_counts(conn)
@@ -535,16 +606,123 @@ def migrate_knowledge(data_root, backup_already=False, from_version=""):
 def _db(data_root):
     root = knowledge_dir(data_root)
     (root / "files").mkdir(parents=True, exist_ok=True)
-    info = upgrade_mod.inspect_db(root / "knowledge.db", "docs")
-    if info["has_tables"] and \
-            info["user_version"] < KNOWLEDGE_SCHEMA_VERSION:
-        migrate_knowledge(data_root)
-    conn = sqlite3.connect(str(root / "knowledge.db"))
-    conn.row_factory = sqlite3.Row
-    _ensure_kb_schema(conn)
-    conn.execute(f"PRAGMA user_version={KNOWLEDGE_SCHEMA_VERSION}")
-    conn.commit()
+    db_path = root / "knowledge.db"
+    existed = db_path.is_file()
+    if existed:
+        info = upgrade_mod.inspect_db(db_path, "docs")
+        if info["has_tables"] and \
+                info["user_version"] < KNOWLEDGE_SCHEMA_VERSION:
+            migrate_knowledge(data_root)
+    conn = _connect_db(db_path)
+    # 已是当前 schema 时绝不执行 DDL/commit：纯读接口不再抢写锁，
+    # 吸收进行中也能正常打开知识库页。
+    if not existed or not _schema_current(conn):
+        _ensure_kb_schema(conn)
+        conn.execute(f"PRAGMA user_version={KNOWLEDGE_SCHEMA_VERSION}")
+        conn.commit()
     return conn, root
+
+
+def repair_knowledge(data_root):
+    """一键修复：备份→完整性检查→补 schema→重建 FTS→checkpoint。
+
+    不删除资料：修复前用 SQLite backup 留一份；数据库若损坏到无法
+    读取，原库改名保留，再仅用 knowledge/files 已保存副本重建索引，
+    不重新扫描电脑源目录。"""
+    def _repair():
+        root = knowledge_dir(data_root)
+        (root / "files").mkdir(parents=True, exist_ok=True)
+        db_path = root / "knowledge.db"
+        actions, backup = [], ""
+        if db_path.is_file() and db_path.stat().st_size:
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            backup_dir = root / "backups"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            backup_path = backup_dir / f"knowledge-before-repair-{stamp}.db"
+            try:
+                src = _connect_db(db_path, timeout=10)
+                try:
+                    dst = sqlite3.connect(str(backup_path))
+                    try:
+                        src.backup(dst)
+                    finally:
+                        dst.close()
+                finally:
+                    src.close()
+                backup = str(backup_path)
+                actions.append("已备份修复前知识库")
+            except sqlite3.Error:
+                # 备份失败不等于资料丢失：原文件仍在，继续尝试修复，
+                # 损坏重建路径会把原库改名保留。
+                actions.append("修复前备份未完成，原库文件保留不动")
+        try:
+            conn, _ = _db(data_root)
+            try:
+                integrity = [r[0] for r in conn.execute(
+                    "PRAGMA integrity_check(20)")]
+                if integrity != ["ok"]:
+                    raise sqlite3.DatabaseError(
+                        "; ".join(integrity)[:300])
+                actions.append("数据库完整性检查通过")
+                if not _schema_current(conn):
+                    _ensure_kb_schema(conn)
+                    conn.execute(
+                        f"PRAGMA user_version={KNOWLEDGE_SCHEMA_VERSION}")
+                    conn.commit()
+                    actions.append("已补齐知识库结构")
+                counts = _kb_counts(conn)
+                orphan = conn.execute(
+                    "SELECT COUNT(*) FROM chunks_fts f LEFT JOIN chunks c "
+                    "ON c.id=f.chunk_id WHERE c.id IS NULL").fetchone()[0]
+                if counts["chunks"] != counts["fts_rows"] or orphan:
+                    rebuilt = _rebuild_fts_from_chunks(conn)
+                    conn.commit()
+                    actions.append(f"已用已有分段重建搜索索引 {rebuilt} 行")
+                elif counts["docs"] and not counts["chunks"]:
+                    rd, rc = _rebuild_chunks_from_stored(conn, root)
+                    conn.commit()
+                    actions.append(
+                        f"已用知识库内保存副本重建 {rd} 份/{rc} 段")
+                else:
+                    actions.append("搜索索引正常，无需重建")
+                try:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except sqlite3.Error:
+                    pass
+                counts = _kb_counts(conn)
+            finally:
+                conn.close()
+        except sqlite3.DatabaseError:
+            # 损坏到无法读取：原库改名保留（不删），用已保存副本重建。
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            preserved = root / f"knowledge-broken-{stamp}.db"
+            for suffix in ("", "-wal", "-shm"):
+                f = Path(str(db_path) + suffix)
+                if f.exists():
+                    f.rename(Path(str(preserved) + suffix))
+            actions.append(f"原损坏索引已保留为 {preserved.name}，未删除")
+            rebuilt = 0
+            for stored in sorted((root / "files").glob("*")):
+                if stored.is_file() and stored.suffix.lower() in SUPPORTED_EXTS:
+                    try:
+                        import_bytes(data_root, stored.name,
+                                     stored.read_bytes(),
+                                     defer_image=True)
+                        rebuilt += 1
+                    except Exception:  # noqa: BLE001 单份失败继续
+                        pass
+            actions.append(f"已用知识库内保存副本重建索引 {rebuilt} 份，"
+                           "未重新扫描电脑")
+            conn, _ = _db(data_root)
+            try:
+                counts = _kb_counts(conn)
+            finally:
+                conn.close()
+        return {"ok": True, "actions": actions, "backup": backup,
+                "docs": counts["docs"], "chunks": counts["chunks"],
+                "message": "知识库修复完成，资料未丢失：" +
+                           "；".join(actions)}
+    return _retry_locked(_repair, attempts=3)
 
 
 def _bigrams(text):
@@ -788,6 +966,10 @@ def process_pending_ocr(data_root, limit=200):
 
 
 def list_docs(data_root, q="", category="", limit=200):
+    return _retry_locked(lambda: _list_docs(data_root, q, category, limit))
+
+
+def _list_docs(data_root, q="", category="", limit=200):
     conn, _ = _db(data_root)
     try:
         rows = conn.execute(
@@ -894,6 +1076,10 @@ def preview_doc(data_root, doc_id):
 # ---------- 检索与引用注入 ----------
 
 def search(data_root, query, limit=8, include_sensitive=True):
+    return _retry_locked(lambda: _search(data_root, query, limit, include_sensitive))
+
+
+def _search(data_root, query, limit=8, include_sensitive=True):
     query = (query or "").strip()
     if not query:
         return {"hits": [], "note": "请输入检索词"}
@@ -984,6 +1170,10 @@ def context_text(data_root, query, include_sensitive=True, limit=5):
 # ---------- 授权目录自动吸收 ----------
 
 def list_sources(data_root):
+    return _retry_locked(lambda: _list_sources(data_root))
+
+
+def _list_sources(data_root):
     conn, _ = _db(data_root)
     try:
         return {"sources": [dict(r) for r in conn.execute(
@@ -1178,11 +1368,7 @@ def scan_source(data_root, source_id, mode="manual"):
     _persist_scan_job(data_root, status="running")
     added = updated = skipped = skipped_dup = pending_ocr = 0
     batch_conn, batch_root = _db(data_root)
-    try:
-        batch_conn.execute("PRAGMA journal_mode=WAL")
-        batch_conn.execute("PRAGMA synchronous=NORMAL")
-    except Exception:
-        pass
+    _last_batch_commit = time.time()
     seen_paths = set()
     cancelled = False
     try:
@@ -1274,8 +1460,10 @@ def scan_source(data_root, source_id, mode="manual"):
                 _scan_state.update(percent=snap["percent"],
                                    elapsed_seconds=snap["elapsed_seconds"],
                                    eta_seconds=snap["eta_seconds"])
-                if _scan_state["done"] % 200 == 0:
+                if _scan_state["done"] % 50 == 0 or \
+                        time.time() - _last_batch_commit >= 2.0:
                     batch_conn.commit()
+                    _last_batch_commit = time.time()
                     _persist_scan_job(
                         data_root,
                         status="paused" if _scan_state.get("paused")
