@@ -166,6 +166,11 @@ func killResidualBackends() []string {
 	for time.Now().Before(deadline) && len(findResidualBackends()) > 0 {
 		time.Sleep(400 * time.Millisecond)
 	}
+	if left := findResidualBackends(); len(left) > 0 {
+		logLine("锁持有者仍未退出 pid=%v（同路径 pythonw），请任务管理器结束", left)
+	} else {
+		logLine("锁持有者已退出，数据库锁已释放")
+	}
 	return []string{"残留的旧后端进程（释放数据库锁）"}
 }
 
@@ -281,9 +286,37 @@ func lockOwnerPid(path string) int {
 
 // cleanupStaleState 清理重启/断电/崩溃残留(须在拿到单实例锁后
 // 调用,避免误删正在运行实例的状态)。返回已清理项说明。
+// cleanupStaleWalShm v1.6.7：无残留进程时清理 stale -shm
+// （共享内存索引，删后 SQLite 按 -wal 重建）；-wal 含未落盘
+// 数据绝不删除，只记录大小供诊断。
+func cleanupStaleWalShm() []string {
+	if len(findResidualBackends()) > 0 {
+		return nil
+	}
+	patterns := []string{
+		filepath.Join(exeRoot, "data", "global.db"),
+		filepath.Join(exeRoot, "knowledge", "knowledge.db"),
+	}
+	if lines, err := filepath.Glob(filepath.Join(exeRoot, "data", "lines", "*", "line.db")); err == nil {
+		patterns = append(patterns, lines...)
+	}
+	var done []string
+	for _, db := range patterns {
+		if wal, err := os.Stat(db + "-wal"); err == nil && wal.Size() > 0 {
+			logLine("WAL 残留 %s 大小=%d（保留，下次打开自动恢复）", db+"-wal", wal.Size())
+		}
+		if err := os.Remove(db + "-shm"); err == nil {
+			done = append(done, "残留的数据库共享内存索引")
+			logLine("已清理 stale -shm %s", db+"-shm")
+		}
+	}
+	return done
+}
+
 func cleanupStaleState() []string {
 	var done []string
 	done = append(done, killResidualBackends()...)
+	done = append(done, cleanupStaleWalShm()...)
 	// 失效 pid 文件:进程不存在或身份不符(PID 已复用)即清
 	if rec, ok := readPidRecord(); ok && !identityMatches(rec) {
 		if err := os.Remove(pidFile()); err == nil {
