@@ -41,10 +41,11 @@ class UpgradeLocked164(unittest.TestCase):
         conn.execute("PRAGMA user_version=1"); conn.commit(); conn.close()
         conn=self.lock_global()
         try:
-            with self.assertRaises(RuntimeError) as cm:
-                Store(self.root)
-            self.assertIn("pythonw.exe", str(cm.exception))
-            self.assertIn("一键修复", str(cm.exception))
+            # v1.6.5：旧结构被锁也先就绪、迁移后台延期，不中止启动
+            store=Store(self.root)
+            self.assertTrue(store.upgrade_status.get("deferred"))
+            self.assertTrue(store.upgrade_status.get("schema_old"))
+            self.assertIn("pythonw.exe", store.upgrade_status["message"])
         finally:
             conn.execute("ROLLBACK"); conn.close()
     def test_launcher_kills_residual_pythonw(self):
