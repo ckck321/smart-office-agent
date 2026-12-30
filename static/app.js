@@ -7036,12 +7036,23 @@ function kbRenderScan(scan) {
     " · 失败 " + (scan.failed || 0) +
     (scan.smart_excluded_dirs ? " · 智能排除目录 " + scan.smart_excluded_dirs : "") +
     (scan.pending_ocr ? " · 图片待 OCR " + scan.pending_ocr : "") +
+    (scan.timed_out ? " · 超时跳过 " + scan.timed_out : "") +
     (scan.phase_label ? "<br>阶段：" + esc(scan.phase_label) +
       "（文档 " + (scan.documents_done || 0) + "/" + (scan.documents_total || 0) +
       "，图片 " + (scan.images_done || 0) + "/" + (scan.images_total || 0) + "）" : "") +
     "<br>已用时 " + kbFmtSecs(scan.elapsed_seconds) +
     " · 预计剩余 " + kbFmtSecs(scan.eta_seconds) +
-    (scan.current ? "<br>当前文件：" + esc(scan.current) : "") +
+    (scan.current ? "<br>当前文件：" + esc(scan.current) +
+      "（已处理 " + kbFmtSecs(scan.current_elapsed_seconds || 0) +
+      (scan.current_timeout_seconds ? " / 超时上限 " +
+        kbFmtSecs(scan.current_timeout_seconds) : "") + "）" : "") +
+    (scan.running && scan.heartbeat_at ? "<br>进度心跳：" +
+      esc(scan.heartbeat_at) + "（" +
+      kbFmtSecs(scan.heartbeat_age_seconds || 0) + "前）" +
+      (scan.watchdog_status ? " · " + esc(scan.watchdog_status) : "") : "") +
+    (scan.stalled ? "<br>看门狗提示：进度心跳停滞，可先点「暂停」再点「继续」恢复；卡死文件会自动超时跳过。" : "") +
+    (scan.last_timeout_file ? "<br>最近超时跳过：" +
+      esc(scan.last_timeout_file) : "") +
     (scan.result && !scan.running ? "<br>" + esc(scan.result) : "") + "</p>" +
     (scan.running ? '<div class="form-actions">' +
       (scan.paused ? '<button class="btn btn-small" data-kb-scan-control="resume">继续</button>'
