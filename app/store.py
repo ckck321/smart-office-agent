@@ -356,8 +356,8 @@ class Store:
         _mkdir_private(self.lines_dir)
         self.global_db = self.root / "global.db"
         self.schema_backup = None
-        self._progress("upgrade", "正在检查数据库版本与锁状态")
-        self.upgrade_status = self._run_upgrade()
+        self._progress("upgrade", "正在检查数据库版本与锁状态（最多 5 秒，超时先打开界面）")
+        self.upgrade_status = self._run_upgrade_deadline()
         self._progress("recovery", "正在恢复上次未完成状态")
         # 迁移延期时旧结构可能缺列，恢复也延期到锁释放后，避免
         # 后端因 no such column 永远不就绪。
@@ -365,7 +365,7 @@ class Store:
                                  if self.upgrade_status.get("deferred")
                                  else self._recover_startup())
         self._progress("ready", "数据初始化完成")
-        if self.upgrade_status.get("deferred"):
+        if self.upgrade_status.get("deferred") and not self.upgrade_status.get("probe_timeout"):
             # v1.6.5：后端先就绪，迁移后台延期重试，不堵启动窗口
             threading.Thread(target=self._deferred_upgrade_retry,
                              daemon=True, name="upgrade-retry").start()
@@ -432,13 +432,13 @@ class Store:
         return sorted(p for p in self.lines_dir.glob("*/line.db")
                       if p.is_file())
 
-    def _data_counts(self):
+    def _data_counts(self, cached=None):
         counts = {"lines": 0, "tasks": 0, "knowledge_docs": 0,
-                  "knowledge_chunks": 0, "saved_keys": 0}
-        if upgrade_mod.inspect_db(self.global_db, "lines")["has_marker"]:
+                  "knowledge_chunks": int((cached or {}).get("knowledge_chunks") or 0), "saved_keys": 0}
+        if upgrade_mod.inspect_db_fast(self.global_db, "lines")["has_marker"]:
             try:
                 conn = sqlite3.connect(
-                    f"file:{self.global_db}?mode=ro", uri=True, timeout=1)
+                    f"file:{self.global_db}?mode=ro", uri=True, timeout=0.3)
                 try:
                     counts["lines"] = conn.execute(
                         "SELECT COUNT(*) FROM lines").fetchone()[0]
@@ -447,7 +447,7 @@ class Store:
             except sqlite3.Error:
                 pass
         for path in self._line_db_paths():
-            if upgrade_mod.inspect_db(path, "tasks")["has_marker"]:
+            if upgrade_mod.inspect_db_fast(path, "tasks")["has_marker"]:
                 try:
                     conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1)
                     try:
@@ -458,15 +458,14 @@ class Store:
                 except sqlite3.Error:
                     pass
         kb_db = self.knowledge_root / "knowledge.db"
-        if upgrade_mod.inspect_db(kb_db, "docs")["has_marker"]:
+        if upgrade_mod.inspect_db_fast(kb_db, "docs")["has_marker"]:
             try:
                 conn = sqlite3.connect(f"file:{kb_db}?mode=ro", uri=True, timeout=1)
                 try:
                     counts["knowledge_docs"] = conn.execute(
                         "SELECT COUNT(*) FROM docs").fetchone()[0]
-                    if upgrade_mod.inspect_db(kb_db, "chunks")["has_marker"]:
-                        counts["knowledge_chunks"] = conn.execute(
-                            "SELECT COUNT(*) FROM chunks").fetchone()[0]
+                    # v1.6.7：绝不在启动时 COUNT chunks（数万分段+
+                    # 移动硬盘会拖数十秒），沿用上次记录值
                 finally:
                     conn.close()
             except sqlite3.Error:
@@ -570,13 +569,11 @@ class Store:
                 continue
             for attempt in range(attempts):
                 try:
-                    conn = sqlite3.connect(str(path), timeout=1 if attempts <= 2 else 5)
+                    conn = sqlite3.connect(str(path), timeout=0.5 if attempts <= 2 else 5)
                     try:
-                        conn.execute("PRAGMA busy_timeout=%d" % (1000 if attempts <= 2 else 5000))
-                        try:
-                            conn.execute("PRAGMA journal_mode=WAL")
-                        except sqlite3.Error:
-                            pass
+                        conn.execute("PRAGMA busy_timeout=%d" % (500 if attempts <= 2 else 5000))
+                        # v1.6.7：探锁绝不 journal_mode=WAL（会触发
+                        # 大 WAL checkpoint/恢复，移动硬盘上卡数十秒）
                         conn.execute("BEGIN IMMEDIATE")
                         conn.execute("ROLLBACK")
                     finally:
@@ -590,6 +587,70 @@ class Store:
                     else:
                         time.sleep(delay)
         return locked
+
+    def _run_upgrade_deadline(self):
+        """v1.6.7：upgrade 探查/迁移硬截止 5 秒，超时延期先打开界面。
+
+        独占锁/大 WAL/移动硬盘慢盘任一环节卡住都不能堵启动页；
+        后台线程继续，完成后更新状态并补恢复，界面横幅白话提示。
+        """
+        try:
+            deadline = float(os.environ.get("MLA_UPGRADE_DEADLINE_SECONDS", "5"))
+        except ValueError:
+            deadline = 5
+        result = {}
+        def worker():
+            try:
+                result["status"] = self._run_upgrade()
+            except Exception as e:  # noqa: BLE001 后台如实记录
+                result["error"] = e
+        thread = threading.Thread(target=worker, daemon=True, name="upgrade-probe")
+        thread.start()
+        thread.join(max(0.1, deadline))
+        if not thread.is_alive():
+            if "error" in result:
+                raise result["error"]
+            return result.get("status") or {}
+        wal = []
+        for path in [self.global_db, self.knowledge_root / "knowledge.db"]:
+            info = upgrade_mod.inspect_db_fast(path)
+            if info["wal_size"] or info["shm_size"]:
+                wal.append({"path": str(path), "wal_size": info["wal_size"],
+                            "shm_size": info["shm_size"]})
+        def finish():
+            thread.join()
+            if "status" in result:
+                self.upgrade_status = result["status"]
+                if not result["status"].get("deferred"):
+                    try:
+                        self.startup_recovery = self._recover_startup()
+                    except Exception:
+                        pass
+                    return
+            else:
+                self.upgrade_status = {**self.upgrade_status,
+                    "message": f"后台升级检查失败：{result.get('error')}，数据未丢失，可点一键修复后重开。"}
+            self._deferred_upgrade_retry()
+        threading.Thread(target=finish, daemon=True, name="upgrade-finish").start()
+        return {
+            "current_version": VERSION, "version_label": VERSION_LABEL,
+            "from_version": "", "to_version": VERSION,
+            "fresh_install": False, "migrated_this_start": False,
+            "show_progress": True, "deferred": True, "probe_timeout": True,
+            "locked_paths": [], "wal_files": wal, "percent": 50,
+            "steps": [], "backup_path": "", "retained_backups": [],
+            "storage_mode": self.storage_mode, "data_dir": str(self.root),
+            "knowledge_dir": str(self.knowledge_root),
+            "adoption": self.adoption_status,
+            "knowledge": {"docs": 0, "chunks": 0,
+                          "index_action": "索引沿用，检查延期，未重新吸收",
+                          "reabsorbed": False},
+            "counts_before": {}, "counts_after": {}, "reabsorbed": False,
+            "message": ("数据库检查超过 5 秒（可能被残留进程占用或移动硬盘大库/WAL 恢复慢），"
+                        "已延期后台处理，先正常打开界面，数据没有丢失。"
+                        "若长时间未完成，关闭软件后运行一键修复清理残留锁再打开。"),
+            "completed_at": _now(),
+        }
 
     def _deferred_upgrade_retry(self):
         """迁移延期后台重试：锁释放后自动完成，不用重开软件。"""
@@ -621,11 +682,11 @@ class Store:
         或一键修复，绝不只抛 database is locked。"""
         state_before = upgrade_mod.read_upgrade_state(self.root)
         previous_version = self._previous_app_version(state_before)
-        global_info = upgrade_mod.inspect_db(self.global_db, "lines")
-        line_infos = [(p, upgrade_mod.inspect_db(p, "tasks"))
+        global_info = upgrade_mod.inspect_db_fast(self.global_db, "lines")
+        line_infos = [(p, upgrade_mod.inspect_db_fast(p, "tasks"))
                       for p in self._line_db_paths()]
         kb_db = self.knowledge_root / "knowledge.db"
-        kb_info = upgrade_mod.inspect_db(kb_db, "docs")
+        kb_info = upgrade_mod.inspect_db_fast(kb_db, "docs")
         existing = bool(
             global_info["has_tables"]
             or any(info["has_tables"] for _p, info in line_infos)
@@ -660,7 +721,7 @@ class Store:
         adopted = bool(self.adoption_status.get("adopted"))
         needs_backup = bool(existing and (version_changed or schema_old
                                           or adopted))
-        counts_before = self._data_counts()
+        counts_before = self._data_counts((state_before.get("last_upgrade") or {}).get("counts_after"))
         steps = [
             {"id": "detect", "label": "识别旧版本数据", "status": "done",
              "detail": (f"旧版本 {('v' + previous_version) if previous_version else '未记录版本'}"
@@ -757,7 +818,7 @@ class Store:
                     "index_action": "尚无知识库，首次导入时创建",
                     "reabsorbed": False}
             mark("knowledge", kb_status["index_action"])
-            counts_after = self._data_counts()
+            counts_after = self._data_counts(counts_before)
             for key in ("lines", "tasks", "knowledge_docs",
                         "knowledge_chunks", "saved_keys"):
                 if counts_after[key] < counts_before[key]:
