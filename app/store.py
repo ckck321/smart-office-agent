@@ -295,7 +295,9 @@ class _Conn(sqlite3.Connection):
 
 
 class Store:
-    def __init__(self, root=None):
+    def __init__(self, root=None, progress=None):
+        self._progress = progress or (lambda stage, detail="": None)
+        self._progress("locating_data", "正在定位数据与知识库目录")
         requested_root = Path(root) if root else default_data_dir()
         self.adoption_status = {
             "adopted": False, "detected_old_folder": "",
@@ -354,8 +356,15 @@ class Store:
         _mkdir_private(self.lines_dir)
         self.global_db = self.root / "global.db"
         self.schema_backup = None
+        self._progress("upgrade", "正在检查数据库版本与锁状态")
         self.upgrade_status = self._run_upgrade()
-        self.startup_recovery = self._recover_startup()
+        self._progress("recovery", "正在恢复上次未完成状态")
+        # 迁移延期时旧结构可能缺列，恢复也延期到锁释放后，避免
+        # 后端因 no such column 永远不就绪。
+        self.startup_recovery = ({"deferred": True}
+                                 if self.upgrade_status.get("deferred")
+                                 else self._recover_startup())
+        self._progress("ready", "数据初始化完成")
         if self.upgrade_status.get("deferred"):
             # v1.6.5：后端先就绪，迁移后台延期重试，不堵启动窗口
             threading.Thread(target=self._deferred_upgrade_retry,
@@ -395,7 +404,7 @@ class Store:
             return ""
         try:
             conn = sqlite3.connect(
-                f"file:{self.global_db}?mode=ro", uri=True)
+                f"file:{self.global_db}?mode=ro", uri=True, timeout=1)
             try:
                 row = conn.execute(
                     "SELECT value FROM global_settings WHERE key='upgrade'"
@@ -429,7 +438,7 @@ class Store:
         if upgrade_mod.inspect_db(self.global_db, "lines")["has_marker"]:
             try:
                 conn = sqlite3.connect(
-                    f"file:{self.global_db}?mode=ro", uri=True)
+                    f"file:{self.global_db}?mode=ro", uri=True, timeout=1)
                 try:
                     counts["lines"] = conn.execute(
                         "SELECT COUNT(*) FROM lines").fetchone()[0]
@@ -440,7 +449,7 @@ class Store:
         for path in self._line_db_paths():
             if upgrade_mod.inspect_db(path, "tasks")["has_marker"]:
                 try:
-                    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+                    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1)
                     try:
                         counts["tasks"] += conn.execute(
                             "SELECT COUNT(*) FROM tasks").fetchone()[0]
@@ -451,7 +460,7 @@ class Store:
         kb_db = self.knowledge_root / "knowledge.db"
         if upgrade_mod.inspect_db(kb_db, "docs")["has_marker"]:
             try:
-                conn = sqlite3.connect(f"file:{kb_db}?mode=ro", uri=True)
+                conn = sqlite3.connect(f"file:{kb_db}?mode=ro", uri=True, timeout=1)
                 try:
                     counts["knowledge_docs"] = conn.execute(
                         "SELECT COUNT(*) FROM docs").fetchone()[0]
@@ -839,9 +848,9 @@ class Store:
         if not path.exists():
             fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             os.close(fd)
-        conn = sqlite3.connect(str(path), timeout=30, factory=_Conn)
+        conn = sqlite3.connect(str(path), timeout=5, factory=_Conn)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA busy_timeout=5000")
         try:
             conn.execute("PRAGMA journal_mode=WAL")
         except sqlite3.Error:
