@@ -31,7 +31,7 @@ class UpgradeProbe167(unittest.TestCase):
                     time.sleep(.3)
                 self.assertIsNotNone(health)
                 self.assertTrue(health['ready'], f"锁未释放界面未打开: {health}")
-                self.assertEqual(health['version'], '1.7.1')
+                self.assertEqual(health['version'], '1.7.2')
                 self.assertLess(time.time() - start, 12)
                 # 首页可打开
                 with urllib.request.urlopen('http://127.0.0.1:18767/', timeout=3) as r:
