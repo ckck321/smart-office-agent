@@ -257,8 +257,11 @@ def status(data_root):
     root = software_root()
     pending = root / "update-pending.json"
     result_file = root / "update-result.json"
+    auto = auto_state(data_root)
+    if load_config(data_root).get("repo") == DEFAULT_REPO:
+        auto["auth_required"] = False  # 默认仓库已公开，清除旧私有提示
     out = {"config": public_config(data_root), "job": job_status(),
-           "auto": auto_state(data_root),
+           "auto": auto,
            "pending": None, "last_result": None}
     for key, p in (("pending", pending), ("last_result", result_file)):
         if p.is_file():
@@ -398,7 +401,9 @@ def auto_check_once(data_root, opener=None, root=None, force=False,
     try:
         checked = check_update(data_root, opener=opener)
     except Exception as e:  # noqa: BLE001 后台检查失败不阻断使用
-        auth = not cfg.get("token")
+        msg = str(e).lower()
+        auth = (not cfg.get("token") and cfg.get("repo") != DEFAULT_REPO
+                and any(x in msg for x in ("401", "403", "404", "not found", "unauthorized", "没找到", "私有仓库")))
         _save_auto_state(data_root, last_result="check_failed",
                          last_error=str(e), auth_required=auth)
         _set_job(status="auth_required" if auth else "failed",
