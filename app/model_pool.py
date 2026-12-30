@@ -9,6 +9,13 @@
 路由：按优先级（数字小先用）依次尝试；额度耗尽（本地记账达上限）、
 限速 429、余额不足 402、鉴权失败 401/403、服务端 5xx、超时/网络错误
 自动切换下一家直至主力，任务不中断；每次切换记事件日志。
+v1.5.7 模型自动调配：填 Key 后自动 GET {base}/models 拉取该服务商
+可用模型并缓存（失败如实报错，不编造列表）；自动调配默认开，按任务
+类型（简单/复杂/代码/文档/视频）+ 成本/免费额度/限速启发式在池内
+选模型（简单便宜快、复杂强模型、代码选代码模型）；敏感只主力为硬
+规则，自动调配也绝不把敏感任务派给免费/备用；失败自动切换备用
+模型与主力；可手动锁定模型（锁定后不自动换，失败仍切换并说明）；
+每次实际使用的模型与调配理由记事件日志与 last_dispatch，界面可见。
 用量为本地记账估算（官方限额以各平台控制台为准）。
 Key 只存本机 data/model_pool.json（0600），公开视图只给掩码。
 """
@@ -186,11 +193,17 @@ def _pool_path(data_root) -> Path:
     return Path(data_root) / "model_pool.json"
 
 
+_DEFAULT_SETTINGS = {"allow_free_business": False,
+                     "allow_free_tasks": False,
+                     # v1.5.7：模型自动调配默认开
+                     "auto_dispatch": True}
+
+
 def _load(data_root) -> dict:
     path = _pool_path(data_root)
     empty = {"entries": [], "usage": {}, "events": [],
-             "settings": {"allow_free_business": False,
-                          "allow_free_tasks": False}}
+             "settings": dict(_DEFAULT_SETTINGS),
+             "last_dispatch": None}
     if not path.is_file():
         return empty
     # 损坏 JSON 隔离备份（.corrupt-*）后按空池处理，不覆盖原文件
@@ -200,8 +213,11 @@ def _load(data_root) -> dict:
     data.setdefault("entries", [])
     data.setdefault("usage", {})
     data.setdefault("events", [])
-    data.setdefault("settings", {"allow_free_business": False,
-                                 "allow_free_tasks": False})
+    data.setdefault("last_dispatch", None)
+    if not isinstance(data.get("settings"), dict):
+        data["settings"] = {}
+    for key, value in _DEFAULT_SETTINGS.items():
+        data["settings"].setdefault(key, value)
     if not isinstance(data["entries"], list):
         data["entries"] = []
     return data
@@ -261,6 +277,19 @@ def public_pool(data_root) -> dict:
                 if e.get("daily_request_cap") else None),
             "last_error": e.get("last_error", ""),
             "last_used_at": e.get("last_used_at", ""),
+            # v1.5.7 自动调配：锁定模型 + 可用模型缓存（公开视图）
+            "locked_model": e.get("locked_model", "") or "",
+            "available_models": [
+                {"id": m.get("id", ""),
+                 "owned_by": m.get("owned_by", "")}
+                for m in ((e.get("models_cache") or {}).get("models")
+                          or []) if isinstance(m, dict) and m.get("id")],
+            "models_count": len(
+                (e.get("models_cache") or {}).get("models") or []),
+            "models_fetched_at": (e.get("models_cache") or {}).get(
+                "fetched_at", ""),
+            "models_error": (e.get("models_cache") or {}).get(
+                "error", ""),
         })
     filled = {e.get("provider_key") for e in data["entries"] if e.get("api_key")}
     catalog = []
@@ -272,8 +301,11 @@ def public_pool(data_root) -> dict:
     return {"catalog": catalog, "main_hint": MAIN_HINT, "entries": entries,
             "events": list(reversed(data["events"][-30:])),
             "settings": data["settings"],
+            "last_dispatch": data.get("last_dispatch"),
             "note": "免费额度为核实日官方口径，以各平台控制台为准；"
-                    "用量为本机记账估算。敏感任务只走主力。"}
+                    "用量为本机记账估算。敏感任务只走主力。"
+                    "自动调配按任务类型在可用模型里选（简单便宜快、"
+                    "复杂强模型），可锁定模型或关闭自动调配。"}
 
 
 def save_entry(data_root, body: dict) -> dict:
@@ -323,6 +355,12 @@ def save_entry(data_root, body: dict) -> dict:
             raise ValidationError(
                 "base_url 的主机已变更：为防止已保存的 API Key 被发往"
                 "新地址，必须重新输入 API Key 后再保存")
+        origin_changed = bool(existing.get("base_url")) and \
+            security_mod.origin_changed(existing.get("base_url", ""),
+                                        base_url)
+        if origin_changed:
+            # 换了服务商主机：旧可用模型缓存作废，须重新拉取
+            existing["models_cache"] = {}
         existing.update({
             "name": name, "base_url": base_url, "model": model, "kind": kind,
             "provider_key": str(body.get("provider_key") or "").strip(),
@@ -335,6 +373,11 @@ def save_entry(data_root, body: dict) -> dict:
             "daily_request_cap": max(0, _safe_int(body.get("daily_request_cap"), 0)),
             "daily_token_cap": max(0, _safe_int(body.get("daily_token_cap"), 0)),
         })
+        if "locked_model" in body:
+            locked = body.get("locked_model")
+            if locked is not None and not isinstance(locked, str):
+                raise ValidationError("locked_model 必须是字符串")
+            existing["locked_model"] = (locked or "").strip()[:200]
         if api_key:
             existing["api_key"] = api_key
         _save(data_root, data)
@@ -354,7 +397,8 @@ def delete_entry(data_root, entry_id: str) -> dict:
 def save_settings(data_root, body: dict) -> dict:
     with _lock:
         data = _load(data_root)
-        for key in ("allow_free_business", "allow_free_tasks"):
+        for key in ("allow_free_business", "allow_free_tasks",
+                    "auto_dispatch"):
             if key in body:
                 if not isinstance(body[key], bool):
                     raise ValidationError(f"{key} 必须是 true/false")
@@ -383,19 +427,478 @@ def _quota_exhausted(data: dict, entry: dict) -> str:
     return ""
 
 
-def select_entry(data_root, sensitive: bool = False):
-    """给 DeerFlow 执行选当前应走的条目（免费优先，敏感只主力）。"""
+# ---------- v1.5.7 模型列表拉取 + 自动调配 ----------
+
+CATEGORY_LABELS = {"simple": "简单任务", "complex": "复杂任务",
+                   "code": "代码任务", "document": "文档任务",
+                   "video": "视频任务", "general": "通用任务"}
+
+_CATEGORY_KEYWORDS = {
+    "code": ("代码", "编程", "程序", "调试", "bug", "脚本开发", "软件开发",
+             "前端", "后端", "数据库", "sql", "爬虫", "单片机", "固件",
+             "plc", "python", "java", "接口开发", "自动化脚本", "源码"),
+    "video": ("视频", "剪辑", "字幕", "配音", "短视频", "分镜", "动画",
+              "直播", "口播", "片头"),
+    "document": ("文档", "报告", "方案书", "投标", "标书", "合同", "论文",
+                 "ppt", "汇报", "说明书", "手册", "报价单", "申请书",
+                 "总结报告", "可行性"),
+}
+_COMPLEX_KEYWORDS = ("分析", "研究", "策略", "规划", "架构", "复杂", "推理",
+                     "评估", "决策", "深度", "全面", "多步骤", "跨部门",
+                     "优化方案", "竞品", "市场调研", "岗位生成", "白话优化")
+_SIMPLE_KEYWORDS = ("翻译", "摘要", "分类", "润色", "改写", "提取", "格式化",
+                    "简单", "快速", "一句话", "连通性测试", "整理名单",
+                    "就绪")
+# 非对话模型（嵌入/语音/图像等）不参与聊天调配，但仍在列表里展示
+_NON_CHAT_MARKERS = ("embedding", "embed", "rerank", "whisper", "tts",
+                     "dall-e", "stable-diffusion", "flux", "moderation",
+                     "text-to-image", "image-gen", "sora", "veo")
+
+
+def classify_task(text: str = "", hint: str = None) -> dict:
+    """按任务文本启发式分类：类别 + 复杂度（纯本地规则，如实标注）。"""
+    text = str(text or "")
+    low = text.lower()
+    hits = {cat: sum(1 for kw in kws if kw in low)
+            for cat, kws in _CATEGORY_KEYWORDS.items()}
+    domain = max(hits, key=lambda c: hits[c]) if max(hits.values()) else ""
+    complex_hits = sum(1 for kw in _COMPLEX_KEYWORDS if kw in low)
+    simple_hits = sum(1 for kw in _SIMPLE_KEYWORDS if kw in low)
+    if complex_hits or len(text) > 500:
+        complexity = "complex"
+    elif domain:
+        # 代码/文档/视频任务不因文本短就按简单任务选便宜模型
+        complexity = "normal"
+    elif simple_hits or len(text) < 60:
+        complexity = "simple"
+    else:
+        complexity = "normal"
+    if hint in CATEGORY_LABELS:
+        category = hint
+    elif domain:
+        category = domain
+    elif complexity == "complex":
+        category = "complex"
+    elif complexity == "simple":
+        category = "simple"
+    else:
+        category = "general"
+    if category == "complex":
+        complexity = "complex"
+    if category == "simple" and complexity == "normal":
+        complexity = "simple"
+    return {"category": category, "complexity": complexity,
+            "label": CATEGORY_LABELS[category]}
+
+
+def _model_size_b(model_id: str):
+    import re
+    sizes = [float(x) for x in
+             re.findall(r"(\d+(?:\.\d+)?)\s*b\b", model_id.lower())]
+    return max(sizes) if sizes else None
+
+
+def score_model(model_id: str, category: str, complexity: str):
+    """模型名启发式打分（无官方能力数据时按命名惯例估算，如实标注）。
+
+    返回 (分数, 标签列表)。简单任务偏好 flash/lite/mini 等便宜快模型，
+    复杂任务偏好 max/pro/大参数/推理模型，代码偏好 coder，视频偏好
+    视觉模型，文档偏好强模型与长上下文。
+    """
+    low = str(model_id or "").lower()
+    size = _model_size_b(low)
+    fast = any(k in low for k in ("flash", "lite", "mini", "nano", "small",
+                                  "turbo", "air", "fast", "instant",
+                                  "haiku", "speed")) or \
+        (size is not None and size <= 14)
+    strong = any(k in low for k in ("max", "ultra", "opus", "reasoner",
+                                    "thinking", "gpt-5", "o3", "o4",
+                                    "kimi-k2", "glm-4.6", "glm-5",
+                                    "deepseek-r1", "-r1")) or \
+        (size is not None and size >= 70) or \
+        ("pro" in low and not fast)
+    coder = any(k in low for k in ("coder", "code", "codestral",
+                                   "starcoder", "devstral"))
+    vision = any(k in low for k in ("-vl", "vision", "omni", "multimodal",
+                                    "gpt-4o", "gemini"))
+    long_ctx = any(k in low for k in ("long", "128k", "256k", "1m",
+                                      "kimi", "moonshot"))
+    score, tags = 0.0, []
+    if complexity == "simple" or category == "simple":
+        if fast:
+            score += 40
+            tags.append("快速便宜")
+        if strong:
+            score -= 15
+            tags.append("强模型留给复杂任务")
+    elif complexity == "complex" or category == "complex":
+        if strong:
+            score += 45
+            tags.append("强模型")
+        if fast:
+            score -= 20
+            tags.append("轻量模型不优先")
+        if size is not None and size >= 32:
+            score += 15
+            tags.append(f"大参数约{int(size)}B")
+    else:
+        if fast:
+            score += 15
+            tags.append("快速便宜")
+        if strong:
+            score += 10
+            tags.append("强模型")
+    if category == "code":
+        if coder:
+            score += 50
+            tags.append("代码专用")
+        elif strong:
+            score += 20
+            tags.append("强模型写代码")
+    elif category == "video":
+        if vision:
+            score += 40
+            tags.append("视觉/多模态")
+        if strong:
+            score += 15
+            tags.append("强模型做脚本策划")
+    elif category == "document":
+        if long_ctx:
+            score += 25
+            tags.append("长上下文")
+        if strong:
+            score += 20
+            tags.append("强模型写文档")
+    if ":free" in low or low.endswith("/free") or "free" in low:
+        score += 10
+        tags.append("免费模型")
+    return score, tags
+
+
+def _chat_capable(model_id: str) -> bool:
+    low = str(model_id or "").lower()
+    return bool(low) and not any(k in low for k in _NON_CHAT_MARKERS)
+
+
+def parse_models_payload(body) -> list:
+    """解析 OpenAI 兼容 GET /models 返回（data/models/裸列表都认）。"""
+    items = []
+    if isinstance(body, dict):
+        for key in ("data", "models", "result"):
+            if isinstance(body.get(key), list):
+                items = body[key]
+                break
+    elif isinstance(body, list):
+        items = body
+    models, seen = [], set()
+    for item in items[:500]:
+        if isinstance(item, str):
+            model_id, owned_by, created = item.strip(), "", None
+        elif isinstance(item, dict):
+            model_id = str(item.get("id") or item.get("name")
+                           or item.get("model") or "").strip()
+            owned_by = str(item.get("owned_by") or item.get("owner")
+                           or "")[:80]
+            created = item.get("created")
+        else:
+            continue
+        if not model_id or model_id in seen:
+            continue
+        seen.add(model_id)
+        models.append({"id": model_id[:200], "owned_by": owned_by,
+                       "created": created if isinstance(
+                           created, (int, float)) else None})
+    return models
+
+
+def _models_url(base_url: str) -> str:
+    url = str(base_url or "").rstrip("/")
+    if url.endswith("/chat/completions"):
+        url = url[:-len("/chat/completions")]
+    if url.endswith("/models"):
+        return url
+    return url + "/models"
+
+
+def _default_models_transport(entry: dict, url: str):
+    check = security_mod.validate_model_url(
+        entry["base_url"], allow_local=bool(entry.get("allow_local")))
+    if not check["ok"]:
+        raise ConnectionError(check["detail"])
+    request = urllib.request.Request(
+        url, method="GET",
+        headers={"Accept": "application/json",
+                 "Authorization": f"Bearer {entry['api_key']}",
+                 "User-Agent": "smart-office-agent/1.5"})
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(request, timeout=20) as resp:
+            return resp.status, json.loads(
+                resp.read(2 * 1024 * 1024).decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        try:
+            body = json.loads(e.read(65536).decode("utf-8", "replace"))
+        except Exception:
+            body = {}
+        return e.code, body
+    except (urllib.error.URLError, TimeoutError, OSError,
+            ValueError) as e:
+        raise ConnectionError(type(e).__name__) from None
+
+
+def fetch_models(data_root, entry_id: str, transport=None) -> dict:
+    """拉取某条目服务商可用模型列表并缓存；失败如实报错不编造。
+
+    transport(entry, url) -> (status, body)，测试可注入。
+    """
+    transport = transport or _default_models_transport
     with _lock:
         data = _load(data_root)
-        for entry in _eligible(data, sensitive):
-            if not _quota_exhausted(data, entry):
-                return {"id": entry["id"], "name": entry.get("name", ""),
-                        "kind": entry.get("kind", "free"),
-                        "base_url": entry["base_url"],
-                        "model": entry["model"],
-                        "allow_local": bool(entry.get("allow_local")),
-                        "api_key": entry["api_key"]}
-    return None
+        entry = next((e for e in data["entries"] if e["id"] == entry_id),
+                     None)
+        if entry is None:
+            raise ValidationError(f"模型池条目不存在：{entry_id}")
+        snapshot = dict(entry)
+    if not snapshot.get("api_key"):
+        raise ValidationError("该条目还没填 API Key，无法拉取模型列表")
+    url = _models_url(snapshot.get("base_url", ""))
+    error = ""
+    models = []
+    try:
+        status, body = transport(snapshot, url)
+    except ConnectionError as e:
+        status, body = 0, {}
+        error = f"拉取模型列表网络错误/超时（{e}），请检查地址与网络后重试"
+    if not error:
+        if status != 200:
+            hint = {401: "Key 无效或无权限", 403: "Key 无效或无权限",
+                    404: "该服务商可能不支持 GET /models 接口",
+                    429: "限速，稍后再刷新"}.get(status, "")
+            error = (f"拉取模型列表失败：HTTP {status}"
+                     + (f"（{hint}）" if hint else "")
+                     + "。已保留原缓存（如有），不编造列表。")
+        else:
+            models = parse_models_payload(body)
+            if not models:
+                error = ("服务商返回了空模型列表，已保留原缓存（如有）；"
+                         "请确认 Key 权限与接口地址。")
+    with _lock:
+        data = _load(data_root)
+        entry = next((e for e in data["entries"] if e["id"] == entry_id),
+                     None)
+        if entry is None:
+            raise ValidationError(f"模型池条目不存在：{entry_id}")
+        cache = entry.get("models_cache") or {}
+        if error:
+            cache["error"] = error
+            cache["last_attempt_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            entry["models_cache"] = cache
+            _record(data, entry, "failed", error)
+            _save(data_root, data)
+            raise ValidationError(error)
+        entry["models_cache"] = {
+            "models": models,
+            "fetched_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "error": ""}
+        _record(data, entry, "models",
+                f"已自动拉取可用模型 {len(models)} 个（GET /models）")
+        _save(data_root, data)
+    pool = public_pool(data_root)
+    pool["fetched_entry_id"] = entry_id
+    pool["fetched_models_count"] = len(models)
+    return pool
+
+
+def set_locked_model(data_root, entry_id: str, locked_model) -> dict:
+    """手动锁定/解锁某条目的模型（空字符串=解锁恢复自动调配）。"""
+    if locked_model is not None and not isinstance(locked_model, str):
+        raise ValidationError("locked_model 必须是字符串")
+    with _lock:
+        data = _load(data_root)
+        entry = next((e for e in data["entries"] if e["id"] == entry_id),
+                     None)
+        if entry is None:
+            raise ValidationError(f"模型池条目不存在：{entry_id}")
+        entry["locked_model"] = (locked_model or "").strip()[:200]
+        _record(data, entry, "models",
+                f"已手动锁定模型 {entry['locked_model']}，不自动更换"
+                if entry["locked_model"] else "已解锁模型，恢复自动调配")
+        _save(data_root, data)
+    return public_pool(data_root)
+
+
+_KIND_LABELS = {"free": "免费额度", "backup": "备用", "main": "主力"}
+
+
+def _dispatch_attempts(data: dict, sensitive: bool, text: str = "",
+                       category: str = None):
+    """生成调配尝试顺序。返回 (attempts, skipped, classification)。
+
+    硬规则：sensitive 时只含主力条目，自动调配/锁定都不能绕过。
+    锁定条目排最前且只用锁定模型；失败后仍可切换到后续尝试。
+    """
+    cls = classify_task(text, hint=category)
+    auto = bool(data["settings"].get("auto_dispatch", True))
+    attempts, skipped = [], []
+    eligible = []
+    for entry in _eligible(data, sensitive):
+        exhausted = _quota_exhausted(data, entry)
+        if exhausted:
+            skipped.append({"from": entry.get("name", ""),
+                            "model": entry.get("locked_model")
+                            or entry.get("model", ""),
+                            "reason": f"额度耗尽跳过：{exhausted}"})
+        else:
+            eligible.append(entry)
+
+    def make(entry, model, reason, score=0.0):
+        return {"id": entry["id"], "name": entry.get("name", ""),
+                "kind": entry.get("kind", "free"),
+                "base_url": entry["base_url"], "model": model,
+                "api_key": entry["api_key"],
+                "allow_local": bool(entry.get("allow_local")),
+                "reason": reason, "score": round(score, 2),
+                "category": cls["category"],
+                "category_label": cls["label"],
+                "complexity": cls["complexity"],
+                "locked": bool(entry.get("locked_model")),
+                "auto_dispatch": auto, "_entry": entry}
+
+    sensitive_note = "敏感任务只走主力（硬规则）；" if sensitive else ""
+    if not auto:
+        for entry in eligible:
+            model = entry.get("locked_model") or entry["model"]
+            reason = (f"{sensitive_note}自动调配已关闭，按优先级使用"
+                      + (f"锁定模型 {model}" if entry.get("locked_model")
+                         else f"配置模型 {model}"))
+            attempts.append(make(entry, model, reason))
+        return attempts, skipped, cls
+
+    locked_entries = [e for e in eligible if e.get("locked_model")]
+    for entry in locked_entries:
+        attempts.append(make(
+            entry, entry["locked_model"],
+            f"{sensitive_note}{cls['label']}：已手动锁定模型 "
+            f"{entry['locked_model']}（{_KIND_LABELS.get(entry.get('kind'), '')}"
+            f"「{entry.get('name', '')}」），不自动更换；"
+            "失败仍自动切换备用并说明", score=999))
+    scored = []
+    for entry in eligible:
+        if entry.get("locked_model"):
+            continue
+        cached = [m["id"] for m in
+                  ((entry.get("models_cache") or {}).get("models") or [])
+                  if isinstance(m, dict) and _chat_capable(m.get("id"))]
+        model_ids = list(dict.fromkeys(
+            [entry["model"]] + [m for m in cached
+                                if m != entry["model"]]))
+        kind = entry.get("kind", "free")
+        if cls["complexity"] == "complex" or cls["category"] in (
+                "code", "document", "video"):
+            kind_bonus = {"free": 18, "backup": 12, "main": 8}.get(kind, 0)
+        else:
+            kind_bonus = {"free": 35, "backup": 15, "main": 0}.get(kind, 0)
+        usage = _usage_today(data, entry["id"])
+        quota_penalty = 0.0
+        cap = int(entry.get("daily_request_cap") or 0)
+        if cap and usage["requests"] >= cap * 0.8:
+            quota_penalty = 10.0  # 免费额度将耗尽：降权，留给更需要的任务
+        error_penalty = 5.0 if entry.get("last_error") else 0.0
+        for model_id in model_ids:
+            score, tags = score_model(model_id, cls["category"],
+                                      cls["complexity"])
+            total = (score + kind_bonus - quota_penalty - error_penalty
+                     - min(int(entry.get("priority", 100)), 1000) / 200.0
+                     + (3.0 if model_id == entry["model"] else 0.0))
+            reason = (f"{sensitive_note}{cls['label']}：自动调配选"
+                      f"{_KIND_LABELS.get(kind, '')}「{entry.get('name', '')}」"
+                      f"模型 {model_id}"
+                      + (f"（{'、'.join(tags)}）" if tags else "（通用模型）")
+                      + ("；免费优先省主力额度" if kind == "free"
+                         and cls["complexity"] != "complex" else "")
+                      + ("；额度将耗尽已降权" if quota_penalty else ""))
+            scored.append(make(entry, model_id, reason, score=total))
+    scored.sort(key=lambda a: -a["score"])
+    # 先保证每家至少一个尝试（失败能换家），再按分数补同家备用模型
+    selected, per_entry = [], {}
+    for attempt in scored:
+        if attempt["id"] not in per_entry:
+            selected.append(attempt)
+            per_entry[attempt["id"]] = 1
+    for attempt in scored:
+        if len(selected) >= 10:
+            break
+        if attempt in selected or per_entry.get(attempt["id"], 0) >= 3:
+            continue
+        selected.append(attempt)
+        per_entry[attempt["id"]] = per_entry.get(attempt["id"], 0) + 1
+    selected.sort(key=lambda a: -a["score"])
+    # 主力兜底必须在尝试链里（除非敏感/锁定已含或主力额度耗尽被跳过）
+    if selected and not any(a["kind"] == "main" for a in selected) \
+            and not any(a["kind"] == "main" for a in attempts):
+        main_best = next((a for a in scored if a["kind"] == "main"), None)
+        if main_best is not None:
+            selected.append(main_best)
+    if selected:
+        # 失败切换顺序：首选模型 → 同服务商备用模型 → 其它家/主力
+        first = selected[0]
+        same_entry = [a for a in selected[1:] if a["id"] == first["id"]]
+        others = [a for a in selected[1:] if a["id"] != first["id"]]
+        selected = [first] + same_entry + others
+    attempts.extend(selected)
+    return attempts, skipped, cls
+
+
+def dispatch_plan(data_root, sensitive: bool = False, text: str = "",
+                  category: str = None) -> dict:
+    """调配预览（不含 Key）：界面/测试查看将选哪个模型及理由。"""
+    with _lock:
+        data = _load(data_root)
+        attempts, skipped, cls = _dispatch_attempts(
+            data, sensitive, text, category)
+    return {"category": cls["category"], "category_label": cls["label"],
+            "complexity": cls["complexity"],
+            "auto_dispatch": bool(
+                data["settings"].get("auto_dispatch", True)),
+            "sensitive": sensitive,
+            "attempts": [{k: v for k, v in a.items()
+                          if k not in ("api_key", "_entry")}
+                         for a in attempts],
+            "skipped": skipped}
+
+
+def _note_dispatch(data: dict, attempt: dict, purpose: str,
+                   switches: list, sensitive: bool) -> dict:
+    info = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "purpose": str(purpose or "")[:80],
+            "category": attempt.get("category", ""),
+            "category_label": attempt.get("category_label", ""),
+            "entry_name": attempt.get("name", ""),
+            "kind": attempt.get("kind", ""),
+            "model": attempt.get("model", ""),
+            "reason": attempt.get("reason", ""),
+            "locked": bool(attempt.get("locked")),
+            "auto_dispatch": bool(attempt.get("auto_dispatch", True)),
+            "sensitive": bool(sensitive),
+            "switches": switches}
+    data["last_dispatch"] = info
+    return info
+
+
+def select_entry(data_root, sensitive: bool = False, purpose: str = "",
+                 task_text: str = "", category: str = None):
+    """给 DeerFlow 执行选当前应走的条目+模型（自动调配，敏感只主力）。"""
+    with _lock:
+        data = _load(data_root)
+        attempts, _skipped, _cls = _dispatch_attempts(
+            data, sensitive, task_text or purpose, category)
+        if not attempts:
+            return None
+        first = attempts[0]
+        return {k: v for k, v in first.items() if k != "_entry"}
 
 
 def _default_transport(entry: dict, payload: dict):
@@ -436,7 +939,7 @@ def _record(data: dict, entry: dict, event: str, detail: str,
     data["events"].append({
         "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "entry": entry.get("name", ""), "kind": entry.get("kind", ""),
-        "event": event, "detail": detail[:200]})
+        "event": event, "detail": detail[:320]})
     data["events"] = data["events"][-200:]
     if event == "used":
         u = _usage_today(data, entry["id"])
@@ -450,30 +953,41 @@ def _record(data: dict, entry: dict, event: str, detail: str,
 
 
 def call_chat(data_root, messages, sensitive: bool = False,
-              purpose: str = "", transport=None) -> dict:
-    """免费优先调用；耗尽/限速/报错自动切换直至主力，任务不中断。"""
+              purpose: str = "", transport=None, task_text: str = "",
+              category: str = None) -> dict:
+    """自动调配调用：按任务类型选模型，耗尽/限速/报错自动切换备用
+    模型与主力，任务不中断；敏感只走主力（硬规则）。"""
     transport = transport or _default_transport
+    text = task_text or purpose
+    if not text and messages:
+        last = messages[-1] if isinstance(messages, list) else {}
+        if isinstance(last, dict) and isinstance(last.get("content"), str):
+            text = last["content"][:1000]
     with _lock:
         data = _load(data_root)
-        candidates = _eligible(data, sensitive)
-        if not candidates:
+        attempts, skipped, _cls = _dispatch_attempts(
+            data, sensitive, text, category)
+        if not attempts:
             raise ValidationError(
                 "模型池没有可用条目" +
                 ("（敏感任务只走主力，请先填主力 API）" if sensitive
                  else "（请先在模型池填免费或主力 API）"))
         switches = []
+        for skip in skipped:
+            entry = next((e for e in data["entries"]
+                          if e.get("name") == skip["from"]), None)
+            if entry:
+                _record(data, entry, "switch", skip["reason"])
+            switches.append(skip)
         last_error = ""
-        for entry in candidates:
-            exhausted = _quota_exhausted(data, entry)
-            if exhausted:
-                _record(data, entry, "switch", f"额度耗尽跳过：{exhausted}")
-                switches.append({"from": entry.get("name", ""),
-                                 "reason": exhausted})
-                continue
-            payload = {"model": entry["model"], "temperature": 0.2,
+        for idx, attempt in enumerate(attempts):
+            entry = attempt["_entry"]
+            # transport 收到条目副本，model 为本次调配选中的模型
+            call_entry = {**entry, "model": attempt["model"]}
+            payload = {"model": attempt["model"], "temperature": 0.2,
                        "messages": messages}
             try:
-                status, body = transport(entry, payload)
+                status, body = transport(call_entry, payload)
             except ConnectionError as e:
                 status, body = 0, {"error": str(e)}
             if status == 200:
@@ -485,21 +999,39 @@ def call_chat(data_root, messages, sensitive: bool = False,
                     usage = body.get("usage") or {}
                     tokens = int(usage.get("total_tokens") or 0)
                     _record(data, entry, "used",
-                            f"{purpose or '模型调用'} 成功"
-                            + (f"，已切换 {len(switches)} 次" if switches else ""),
+                            f"{purpose or '模型调用'} 成功 · 模型 "
+                            f"{attempt['model']} · {attempt['reason']}"
+                            + (f"（已切换 {len(switches)} 次）"
+                               if switches else ""),
                             tokens=tokens)
+                    info = _note_dispatch(data, attempt, purpose,
+                                          switches, sensitive)
                     _save(data_root, data)
                     return {"content": content, "entry_id": entry["id"],
                             "entry_name": entry.get("name", ""),
                             "kind": entry.get("kind", ""),
+                            "model": attempt["model"],
+                            "category": attempt["category"],
+                            "category_label": attempt["category_label"],
+                            "dispatch_reason": attempt["reason"],
+                            "locked": attempt["locked"],
+                            "auto_dispatch": attempt["auto_dispatch"],
+                            "dispatch": info,
                             "switches": switches, "tokens": tokens}
-            if status and status not in _SWITCH_STATUS:
+            # 400 多为模型名配置错误：同服务商还有备用模型时切换模型，
+            # 否则停下如实报错，不掩盖配置问题（原有规则）
+            same_entry_next = any(
+                a["id"] == attempt["id"] for a in attempts[idx + 1:])
+            if status and status not in _SWITCH_STATUS \
+                    and not (status == 400 and same_entry_next):
                 _record(data, entry, "failed",
-                        f"HTTP {status}（配置类错误，不切换以免掩盖问题）")
+                        f"模型 {attempt['model']} 返回 HTTP {status}"
+                        "（配置类错误，不切换以免掩盖问题）")
                 _save(data_root, data)
                 raise ValidationError(
-                    f"{entry.get('name', '')} 返回 HTTP {status}，"
-                    "多为模型名/参数配置错误，已停止切换，请检查该条目配置。")
+                    f"{entry.get('name', '')} 模型 {attempt['model']} "
+                    f"返回 HTTP {status}，多为模型名/参数配置错误，"
+                    "已停止切换，请检查该条目配置或刷新可用模型列表。")
             # 失败尝试也计数（多数平台失败请求计入限额，本地上限不低估）
             u = _usage_today(data, entry["id"])
             u["requests"] += 1
@@ -511,34 +1043,66 @@ def call_chat(data_root, messages, sensitive: bool = False,
                 reason = "余额/额度不足 402"
             elif status in (401, 403):
                 reason = f"Key 无效或无权限 {status}"
-            last_error = f"{entry.get('name', '')}：{reason}"
-            _record(data, entry, "switch", f"{reason}，自动切换下一家")
-            switches.append({"from": entry.get("name", ""), "reason": reason})
+            elif status == 404:
+                reason = "模型不存在 404"
+            elif status == 400:
+                reason = "模型配置错误 400"
+            locked_note = ("（已锁定模型失败，按规则切换备用并说明）"
+                           if attempt["locked"] else "")
+            last_error = (f"{entry.get('name', '')} 模型 "
+                          f"{attempt['model']}：{reason}")
+            nxt = attempts[idx + 1] if idx + 1 < len(attempts) else None
+            _record(data, entry, "switch",
+                    f"模型 {attempt['model']} {reason}{locked_note}，"
+                    + (f"自动切换到「{nxt['name']}」模型 {nxt['model']}"
+                       if nxt else "无更多备用"))
+            switches.append({"from": entry.get("name", ""),
+                             "model": attempt["model"],
+                             "reason": reason + locked_note})
         _save(data_root, data)
         raise ValidationError(
-            f"模型池全部不可用（已依次尝试 {len(candidates)} 家，"
+            f"模型池全部不可用（已依次尝试 {len(attempts)} 个模型，"
             f"最后错误：{last_error}）。请检查 Key/额度后重试。")
 
 
-def candidates(data_root, sensitive: bool = False) -> list:
-    """执行路径候选条目（免费优先；敏感只主力），含 Key 仅供本机内部用。"""
+def candidates(data_root, sensitive: bool = False, purpose: str = "",
+               task_text: str = "", category: str = None) -> list:
+    """执行路径调配尝试链（自动调配；敏感只主力），含 Key 仅供内部用。
+
+    每项含本次选中的 model 与调配 reason，失败时按序切换备用模型/主力。
+    """
     with _lock:
         data = _load(data_root)
-        return [{"id": e["id"], "name": e.get("name", ""),
-                 "kind": e.get("kind", "free"), "base_url": e["base_url"],
-                 "model": e["model"], "api_key": e["api_key"],
-                 "allow_local": bool(e.get("allow_local"))}
-                for e in _eligible(data, sensitive)
-                if not _quota_exhausted(data, e)]
+        attempts, _skipped, _cls = _dispatch_attempts(
+            data, sensitive, task_text or purpose, category)
+        return [{k: v for k, v in a.items() if k != "_entry"}
+                for a in attempts]
 
 
 def record_external(data_root, entry_id: str, event: str, detail: str,
-                    tokens: int = 0) -> None:
-    """DeerFlow 执行路径的用量/切换记账。"""
+                    tokens: int = 0, model: str = "", reason: str = "",
+                    category: str = "", category_label: str = "",
+                    purpose: str = "", switches=None,
+                    sensitive: bool = False, locked: bool = False,
+                    auto_dispatch: bool = True) -> None:
+    """DeerFlow 执行路径的用量/切换记账，并记录实际模型与调配理由。"""
     with _lock:
         data = _load(data_root)
         entry = next((e for e in data["entries"] if e["id"] == entry_id),
                      None)
         if entry:
-            _record(data, entry, event, detail, tokens=tokens)
+            full = detail
+            if model and model not in full:
+                full += f" · 模型 {model}"
+            if reason and event == "used":
+                full += f" · {reason}"
+            _record(data, entry, event, full, tokens=tokens)
+            if event == "used" and model:
+                _note_dispatch(data, {
+                    "name": entry.get("name", ""),
+                    "kind": entry.get("kind", ""), "model": model,
+                    "reason": reason, "category": category,
+                    "category_label": category_label,
+                    "locked": locked, "auto_dispatch": auto_dispatch},
+                    purpose, switches or [], sensitive)
             _save(data_root, data)
