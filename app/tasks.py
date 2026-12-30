@@ -384,7 +384,8 @@ def find_role(store, line_id, assignee_role):
 
 def _task_dict(row):
     d = dict(row)
-    for key in ("input", "artifacts", "review_history", "quality"):
+    for key in ("input", "artifacts", "review_history", "quality",
+                "model_dispatch"):
         raw = d.get(key)
         if raw and isinstance(raw, str):
             try:
@@ -398,8 +399,22 @@ def _task_dict(row):
     # 质量评分：旧任务/未回执任务为 None（未评估），与低分区分
     if not isinstance(d.get("quality"), dict) or not d["quality"]:
         d["quality"] = None
+    if not isinstance(d.get("model_dispatch"), dict) \
+            or not d["model_dispatch"]:
+        d["model_dispatch"] = None
     d["manual"] = bool(d.get("receipt_manual"))
     return d
+
+
+def record_model_dispatch(store, line_id, task_id, info):
+    """记录本次任务实际使用的模型与调配理由（任务详情展示）。"""
+    get_task(store, line_id, task_id)
+    with _LOCK, store.connect_line(line_id) as conn:
+        conn.execute(
+            "UPDATE tasks SET model_dispatch=?, updated_at=? WHERE id=?",
+            (json.dumps(info or {}, ensure_ascii=False), _now(), task_id))
+        conn.commit()
+    return get_task(store, line_id, task_id)
 
 
 def create_task(store, line_id, title, goal="", assignee_role="",
