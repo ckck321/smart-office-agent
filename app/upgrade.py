@@ -20,6 +20,7 @@ import json
 import os
 import shutil
 import sqlite3
+import struct
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -112,6 +113,44 @@ def inspect_db(path, marker_table=None):
         finally:
             conn.close()
     except (OSError, sqlite3.Error) as e:
+        info["integrity"] = "error"
+        info["error"] = f"{type(e).__name__}: {e}"
+    return info
+
+
+def inspect_db_fast(path, marker_table=None):
+    """v1.6.7 启动探查只读文件头，绝不打开 SQLite。
+
+    移动硬盘大库 + WAL 未 checkpoint 时，仅 mode=ro 打开也可能
+    做 WAL 恢复/等 -shm 锁数十秒。user_version 在文件头偏移 60，
+    直接读 100 字节即可；表存在性按已知库路径+文件大小推定，
+    真正迁移时再打开校验。附带 WAL/SHM 大小供锁诊断。
+    """
+    path = Path(path)
+    info = {"path": str(path), "exists": path.is_file(),
+            "size": path.stat().st_size if path.is_file() else 0,
+            "user_version": 0, "has_tables": False,
+            "marker_table": marker_table or "", "has_marker": False,
+            "integrity": "header_only", "error": "",
+            "wal_size": 0, "shm_size": 0}
+    for suffix, key in (("-wal", "wal_size"), ("-shm", "shm_size")):
+        side = Path(str(path) + suffix)
+        if side.is_file():
+            info[key] = side.stat().st_size
+    if not info["exists"] or info["size"] == 0:
+        info["integrity"] = "empty"
+        return info
+    try:
+        with open(path, "rb") as f:
+            header = f.read(100)
+        if len(header) >= 64 and header[:16] == b"SQLite format 3\x00":
+            info["user_version"] = struct.unpack(">I", header[60:64])[0]
+            info["has_tables"] = info["size"] > 4096
+            info["has_marker"] = bool(marker_table and info["has_tables"])
+        else:
+            info["integrity"] = "error"
+            info["error"] = "不是 SQLite 数据库文件头"
+    except OSError as e:
         info["integrity"] = "error"
         info["error"] = f"{type(e).__name__}: {e}"
     return info
