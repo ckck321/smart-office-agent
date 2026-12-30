@@ -269,6 +269,116 @@ def _usage_today(data: dict, entry_id: str) -> dict:
     return u
 
 
+
+_CONNECTIVITY_LABELS = {
+    "not_saved": "未保存 Key",
+    "saved_untested": "已保存，未检测",
+    "checking": "正在检测",
+    "ok": "已保存，检测通过",
+    "failed": "已保存，检测失败",
+    "expired": "检测已过期",
+}
+
+
+def connectivity_of(entry: dict) -> dict:
+    """条目连通性状态（v1.7.1）：明确区分已保存未检测/失败/通过。
+
+    旧版条目没有 connectivity 字段：若模型列表已拉取且包含配置
+    模型，视为检测通过证据；否则如实标已保存未检测，不再让向导
+    误报“尚无一条线配置模型”。
+    """
+    if not entry.get("api_key"):
+        status, detail, checked_at = "not_saved", "尚未保存 API Key", ""
+    else:
+        conn = entry.get("connectivity") or {}
+        status = str(conn.get("status") or "")
+        detail = str(conn.get("detail") or "")
+        checked_at = str(conn.get("checked_at") or "")
+        if status not in _CONNECTIVITY_LABELS:
+            cache = entry.get("models_cache") or {}
+            ids = [m.get("id") for m in (cache.get("models") or [])
+                   if isinstance(m, dict)]
+            if entry.get("model") in ids and cache.get("fetched_at"):
+                status, checked_at = "ok", cache["fetched_at"]
+                detail = (f"模型列表已拉取（{len(ids)} 个）且包含配置模型 "
+                          f"{entry.get('model', '')}")
+            elif cache.get("error"):
+                status = "failed"
+                detail = cache["error"]
+                checked_at = cache.get("last_attempt_at", "")
+            else:
+                status = "saved_untested"
+                detail = "API 已保存到模型池，尚未做连通性检测"
+        if status == "ok" and checked_at:
+            try:
+                from datetime import datetime, timedelta
+                when = datetime.fromisoformat(checked_at)
+                if datetime.now() - when > timedelta(hours=24):
+                    status = "expired"
+                    detail = "连通性检测已超过 24 小时，请一键重新检测"
+            except ValueError:
+                pass
+    return {"status": status, "label": _CONNECTIVITY_LABELS[status],
+            "detail": detail, "checked_at": checked_at}
+
+
+def get_entry_internal(data_root, entry_id: str) -> dict:
+    with _lock:
+        data = _load(data_root)
+        entry = next((e for e in data["entries"] if e["id"] == entry_id),
+                     None)
+        if entry is None:
+            raise ValidationError(f"模型池条目不存在：{entry_id}")
+        return dict(entry)
+
+
+def record_connectivity(data_root, entry_id: str, ok: bool,
+                        detail: str, model: str = None) -> dict:
+    with _lock:
+        data = _load(data_root)
+        entry = next((e for e in data["entries"] if e["id"] == entry_id),
+                     None)
+        if entry is None:
+            raise ValidationError(f"模型池条目不存在：{entry_id}")
+        if model:
+            entry["model"] = model
+        entry["connectivity"] = {
+            "status": "ok" if ok else "failed",
+            "detail": str(detail or "")[:500],
+            "checked_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "model": entry.get("model", ""),
+            "base_url": entry.get("base_url", ""),
+        }
+        if ok:
+            entry["last_error"] = ""
+        _record(data, entry, "models" if ok else "failed",
+                ("连通性检测通过：" if ok else "连通性检测失败：")
+                + str(detail or "")[:300])
+        _save(data_root, data)
+    return public_pool(data_root)
+
+
+def connectivity_summary(data_root) -> dict:
+    """向导用汇总：通过 > 未检测/过期 > 失败，附一键检测目标。"""
+    pool = public_pool(data_root)
+    entries = [e for e in pool["entries"]
+               if e.get("enabled", True) and e.get("has_api_key")]
+    for wanted in ("ok", "saved_untested", "expired", "failed"):
+        hit = next((e for e in entries
+                    if e.get("connectivity_status") == wanted), None)
+        if hit:
+            return {"status": wanted, "entry_id": hit["id"],
+                    "entry_name": hit.get("name", ""),
+                    "kind": hit.get("kind", ""),
+                    "model": hit.get("model", ""),
+                    "detail": hit.get("connectivity_detail", ""),
+                    "checked_at": hit.get("connectivity_checked_at", ""),
+                    "entries": entries}
+    return {"status": "not_saved", "entry_id": "", "entry_name": "",
+            "kind": "", "model": "", "detail": "", "checked_at": "",
+            "entries": entries}
+
+
 def public_pool(data_root) -> dict:
     with _lock:
         data = _load(data_root)
@@ -312,6 +422,8 @@ def public_pool(data_root) -> dict:
                 "fetched_at", ""),
             "models_error": (e.get("models_cache") or {}).get(
                 "error", ""),
+            **{f"connectivity_{k}": v for k, v in
+               connectivity_of(e).items()},
         })
     filled = {e.get("provider_key") for e in data["entries"] if e.get("api_key")}
     catalog = []
@@ -377,6 +489,10 @@ def save_entry(data_root, body: dict) -> dict:
             raise ValidationError(
                 "base_url 的主机已变更：为防止已保存的 API Key 被发往"
                 "新地址，必须重新输入 API Key 后再保存")
+        _old_conn_tuple = (existing.get("base_url", ""),
+                           existing.get("model", ""),
+                           existing.get("api_key", ""),
+                           bool(existing.get("allow_local")))
         origin_changed = bool(existing.get("base_url")) and \
             security_mod.origin_changed(existing.get("base_url", ""),
                                         base_url)
@@ -408,6 +524,15 @@ def save_entry(data_root, body: dict) -> dict:
             existing["locked_model"] = (locked or "").strip()[:200]
         if api_key:
             existing["api_key"] = api_key
+        if _old_conn_tuple != (existing.get("base_url", ""),
+                               existing.get("model", ""),
+                               existing.get("api_key", ""),
+                               bool(existing.get("allow_local"))):
+            existing["connectivity"] = {
+                "status": "saved_untested",
+                "detail": "API 已保存到模型池，尚未做连通性检测",
+                "checked_at": "", "model": existing.get("model", ""),
+                "base_url": existing.get("base_url", "")}
         _save(data_root, data)
     return public_pool(data_root)
 
