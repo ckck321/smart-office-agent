@@ -9,7 +9,7 @@ tests/test_theme_version.py 会校验各处与这里一致，改漏会报红。
 """
 
 APP_NAME = "智能办公室 Agent"
-VERSION = "1.6.3"
+VERSION = "1.6.4"
 VERSION_LABEL = f"v{VERSION}"
 
 
