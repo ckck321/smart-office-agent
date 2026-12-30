@@ -95,8 +95,9 @@ def inspect_db(path, marker_table=None):
         info["integrity"] = "empty"
         return info
     try:
-        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=1)
         try:
+            conn.execute("PRAGMA busy_timeout=1000")
             info["user_version"] = int(
                 conn.execute("PRAGMA user_version").fetchone()[0] or 0)
             tables = {r[0] for r in conn.execute(
@@ -104,8 +105,10 @@ def inspect_db(path, marker_table=None):
                 "('table','view')")}
             info["has_tables"] = bool(tables)
             info["has_marker"] = bool(marker_table and marker_table in tables)
-            row = conn.execute("PRAGMA quick_check").fetchone()
-            info["integrity"] = str(row[0]) if row else "unknown"
+            # v1.6.6：启动探查绝不做全库 quick_check。知识库数万
+            # 文档/分段且在移动硬盘上时，每次 inspect 都全库扫描会
+            # 让后端数分钟不就绪；完整性检查只在一键修复时做。
+            info["integrity"] = "not_checked"
         finally:
             conn.close()
     except (OSError, sqlite3.Error) as e:
