@@ -47,8 +47,9 @@ import (
 const (
 	appName     = "智能办公室 Agent"
 	defaultPort = 8765
-	// v1.6.5：后端迁移/锁等待可能超过旧 30 秒，等待延长到 120 秒
-	backendReadyTimeout = 120 * time.Second
+	// v1.6.6：健康探针先就绪；单次最多等 60 秒，超时清残留重试一次，
+	// 不再 3 次×120 秒叠加停在启动页数分钟
+	backendReadyTimeout = 60 * time.Second
 )
 
 // onBackendProgress 启动进度回调（窗口加载页显示），可为 nil。
@@ -411,6 +412,36 @@ func probeVersion(port int) (version string, isApp bool) {
 	return info.Version, true
 }
 
+type healthStatus struct {
+	Name    string `json:"name"`
+	Version string `json:"version"`
+	Ready   bool   `json:"ready"`
+	Stage   string `json:"stage"`
+	Detail  string `json:"detail"`
+	Error   string `json:"error"`
+}
+
+func probeHealth(port int) (healthStatus, bool) {
+	client := &http.Client{Timeout: 900 * time.Millisecond}
+	resp, err := client.Get(baseURL(port) + "/api/health")
+	if err != nil {
+		return healthStatus{}, false
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 65536))
+	var h healthStatus
+	if json.Unmarshal(body, &h) != nil || h.Name != appName {
+		return healthStatus{}, false
+	}
+	return h, true
+}
+func lastLogLine() string {
+	lines := strings.Split(strings.TrimSpace(logTail(3)), "\n")
+	if len(lines) == 0 {
+		return ""
+	}
+	return lines[len(lines)-1]
+}
 func portFree(port int) bool {
 	ln, err := net.Listen("tcp", "127.0.0.1:"+strconv.Itoa(port))
 	if err != nil {
@@ -468,7 +499,9 @@ p{color:#9ca3af;font-size:14px;margin:0}
 <div class="logo">智能办公室 <span>Agent</span></div>
 <p style="margin-top:10px">v` + appVersion + `</p>
 <div class="bar"><i></i></div>
-<p id="status">正在启动本地服务，请稍候…（最多等待 120 秒）</p>
+<p id="status">正在启动本地服务，请稍候…（最多等待 60 秒）</p>
+<pre id="log" style="max-width:760px;white-space:pre-wrap;color:#6b7280;font-size:12px;line-height:1.6"></pre>
+<button id="repair" style="display:none;margin-top:18px;padding:10px 22px;border:0;border-radius:8px;background:#0f766e;color:white;font-size:15px" onclick="window.mlaRepair&&window.mlaRepair()">一键修复并重试</button>
 </body></html>`
 
 func errorHTML(msg string) string {
@@ -479,7 +512,8 @@ justify-content:center;background:#0b101c;color:#e5e7eb;padding:40px;
 font-family:"Segoe UI","Microsoft YaHei",sans-serif;text-align:center}
 h1{font-size:24px} p{color:#fca5a5;line-height:1.8;max-width:640px}
 </style></head><body><h1>启动失败</h1><p>` + msg + `</p>
-<p style="color:#9ca3af">关闭窗口后重新双击「智能办公室Agent.exe」可重试。</p>
+<button style="padding:10px 22px;border:0;border-radius:8px;background:#0f766e;color:white;font-size:15px" onclick="window.mlaRepair&&window.mlaRepair()">一键修复并重试</button>
+<p style="color:#9ca3af">一键修复会结束同路径残留进程、清理锁并重开，不动 data 与 knowledge。</p>
 </body></html>`
 }
 
@@ -566,6 +600,7 @@ func startBackend(internal, pythonw, runPy string) (*backend, error) {
 	code := randomHex(24)
 	logPath := filepath.Join(appDataDir(), "logs", "launcher.log")
 
+	killResidualBackends() // v1.6.6：每次启动先清同路径残留，释放锁/端口
 	if version, isApp := probeVersion(defaultPort); isApp {
 		if version != appVersion {
 			logLine("检测到旧版服务 v%s 在 %d 运行，准备重启为 v%s",
@@ -601,7 +636,7 @@ func startBackend(internal, pythonw, runPy string) (*backend, error) {
 	for _, port := range candidates {
 		// 后端起不来时不再逐端口重试数分钟无窗口：最多尝试 3 次，
 		// 后端连续退出 2 次判定为程序/数据问题，立即弹窗给日志。
-		if attempts >= 3 || exitedCount >= 2 {
+		if attempts >= 2 || exitedCount >= 2 {
 			break
 		}
 		if !portFree(port) {
@@ -656,20 +691,32 @@ func startBackend(internal, pythonw, runPy string) (*backend, error) {
 		lastProgress := time.Time{}
 		ready := false
 		for time.Now().Before(deadline) {
-			if version, isApp := probeVersion(port); isApp {
-				if version == appVersion {
-					ready = true
-				} else {
-					logLine("端口 %d 上服务版本 v%s 与壳 v%s 不一致",
-						port, version, appVersion)
+			if h, isApp := probeHealth(port); isApp {
+				if h.Version != appVersion {
+					logLine("端口 %d 上服务版本 v%s 与壳 v%s 不一致", port, h.Version, appVersion)
+					break
 				}
-				break
+				if h.Ready {
+					ready = true
+					break
+				}
+				if h.Stage == "error" {
+					lastErr = fmt.Errorf("数据初始化失败：%s", h.Error)
+					break
+				}
+				if time.Since(lastProgress) >= 2*time.Second {
+					lastProgress = time.Now()
+					backendProgress(fmt.Sprintf("正在启动… 已等待 %d 秒（最多 60 秒）\n阶段：%s %s\n%s", int(time.Since(startedAt).Seconds()), h.Stage, h.Detail, lastLogLine()))
+				}
+			} else if version, isApp := probeVersion(port); isApp && version == appVersion {
+				ready = true
+				break // 兼容无 health 的旧后端
 			}
-			if time.Since(lastProgress) >= 5*time.Second {
+			if time.Since(lastProgress) >= 2*time.Second {
 				lastProgress = time.Now()
 				backendProgress(fmt.Sprintf(
-					"正在启动本地服务… 已等待 %d 秒（最多 120 秒，数据库迁移/锁释放需要时间，请勿关闭）",
-					int(time.Since(startedAt).Seconds())))
+					"正在启动本地服务… 已等待 %d 秒（最多 60 秒）\n%s",
+					int(time.Since(startedAt).Seconds()), lastLogLine()))
 			}
 			select {
 			case err := <-exited:
@@ -682,8 +729,10 @@ func startBackend(internal, pythonw, runPy string) (*backend, error) {
 		}
 		if !ready {
 			killTree(cmd.Process.Pid)
+			time.Sleep(600 * time.Millisecond)
+			killResidualBackends()
 			if lastErr == nil {
-				lastErr = fmt.Errorf("服务 120 秒内未就绪（端口 %d）", port)
+				lastErr = fmt.Errorf("服务 60 秒内未就绪（端口 %d），已清残留重试", port)
 			}
 			continue
 		}
@@ -787,12 +836,20 @@ func main() {
 	}
 	defer w.Destroy()
 	var backendPtr atomic.Pointer[backend]
+	startShown := time.Now()
 	onBackendProgress = func(msg string) {
+		showRepair := time.Since(startShown) > 20*time.Second
 		w.Dispatch(func() {
-			w.Eval("var e=document.getElementById('status');if(e)e.textContent=" +
-				strconv.Quote(msg))
+			w.Eval("var e=document.getElementById('status');if(e)e.textContent=" + strconv.Quote(msg) +
+				";var r=document.getElementById('repair');if(r)r.style.display=" + strconv.Quote(map[bool]string{true: "block", false: "none"}[showRepair]))
 		})
 	}
+	_ = w.Bind("mlaRepair", func() {
+		if b := backendPtr.Load(); b != nil {
+			b.stop()
+		}
+		repairAndRelaunch()
+	})
 	go func() {
 		for {
 			time.Sleep(400 * time.Millisecond)
@@ -812,8 +869,8 @@ func main() {
 				w.Navigate("data:text/html;charset=utf-8," +
 					url.PathEscape(errorHTML(
 						"启动失败："+err.Error()+
-						"<br>日志："+logFilePath()+
-						"<br>关闭窗口后重新双击可重试；仍不行运行 _internal 里的一键修复。")))
+							"<br>日志："+logFilePath()+
+							"<br>关闭窗口后重新双击可重试；仍不行运行 _internal 里的一键修复。")))
 			})
 			return
 		}
