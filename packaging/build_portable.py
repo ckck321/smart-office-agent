@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""一键打包 Windows 便携版 + 源码包（覆盖 ~/workspace/your_files/ 两包）。
+"""一键打包 Windows 便携版 + 源码包（文件名带版本号，写入 ~/workspace/your_files/）。
 
 流程：
 1. 从 app/version.py（版本单一来源）同步桌面壳 version.go 与
@@ -41,8 +41,8 @@ sys.path.insert(0, str(ROOT))
 from app.version import APP_NAME, VERSION, VERSION_LABEL  # noqa: E402
 
 YOUR_FILES = Path.home() / "workspace" / "your_files"
-PORTABLE_ZIP = YOUR_FILES / "智能办公室Agent-Windows便携版.zip"
-SOURCE_ZIP = YOUR_FILES / "智能办公室Agent-源码.zip"
+PORTABLE_ZIP = YOUR_FILES / f"智能办公室Agent-Windows便携版-{VERSION_LABEL}.zip"
+SOURCE_ZIP = YOUR_FILES / f"智能办公室Agent-源码-{VERSION_LABEL}.zip"
 PORTABLE_ROOT = "智能办公室Agent-Windows便携版"
 SOURCE_ROOT = "智能办公室Agent-源码"
 EXE_NAME = "智能办公室Agent.exe"
