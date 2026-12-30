@@ -150,7 +150,7 @@ class OperationsV150Test(unittest.TestCase):
                       'data-view="modelpool"', "nav-group",
                       "gstat-ready", "gstat-kb", "office-info-panel",
                       "btn-diagnostics-run", "form-schedule",
-                      "results-preview", "v1.6.7"):
+                      "results-preview", "v1.7.0"):
             self.assertIn(token, html)
         for token in ("loadOperations", "runDiagnostics", "loadCosts",
                       "previewResult", "loadSchedules", "loadBackup",

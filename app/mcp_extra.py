@@ -154,3 +154,93 @@ MCP_EXTRA = [
   "uvx --from kinocut kino --mcp","https://github.com/KyaniteLabs/kinocut",
   "视频媒体","视频剪辑 ffmpeg 字幕 短视频",["制作"]),
 ]
+
+# v1.7.0：精选条目全部锁定固定版本（2026-12-30 从 npm/PyPI 官方
+# 注册表核实版本与许可证），绝不按 latest 安装。升级须重新核实后改这里。
+MCP_VERSIONS = {
+    "com.notion/mcp-server": "2.7.0",
+    "com.microsoft/markitdown-mcp": "0.0.1a9",
+    "io.github/docling-project.docling-mcp": "3.5.1",
+    "io.github/haris-musa.excel-mcp-server": "2.6.4",
+    "io.github/vivekvells.mcp-pandoc": "0.11.1",
+    "io.github/taylorwilsdon.google-workspace-mcp": "2.12.0",
+    "io.github/markuspfundstein.mcp-obsidian": "0.2.3",
+    "io.github/domdomegg.airtable-mcp-server": "2.1.1",
+    "com.brave/search-mcp-server": "2.2.0",
+    "ai.tavily/mcp": "0.2.22",
+    "ai.exa/mcp-server": "3.7.0",
+    "io.github/firecrawl.firecrawl-mcp-server": "3.47.0",
+    "ai.perplexity/mcp-server": "1.5.0",
+    "io.github/blazickjp.arxiv-mcp-server": "0.8.5",
+    "com.mongodb/mcp-server": "3.6.0",
+    "io.redis/mcp-redis": "0.5.1",
+    "com.supabase/mcp-server": "0.23.0",
+    "io.github/benborla.mcp-server-mysql": "2.0.9",
+    "com.motherduck/mcp-server": "1.1.1",
+    "io.github/chrome-devtools.chrome-devtools-mcp": "1.17.0",
+    "com.upstash/context7-mcp": "4.9.21",
+    "io.github/flux159.mcp-server-kubernetes": "4.2.5",
+    "io.github/zereight.mcp-gitlab": "3.6.0",
+    "io.github/glips.figma-context-mcp": "0.13.3",
+    "io.github/antvis.mcp-server-chart": "0.9.10",
+    "io.github/weather-mcp.weather-mcp": "1.144.0",
+    "com.larksuite/lark-mcp": "0.5.1",
+    "io.github/korotovsky.slack-mcp-server": "1.3.0",
+    "io.github/kimtaeyoon83.mcp-server-youtube-transcript": "0.1.1",
+    "io.github/kyanitelabs.kinocut": "2.6.1",
+    "io.github/bytebase.dbhub": "2.9.0",
+    "com.baidu/baidu-map-mcp": "1.0.5",
+}
+
+# 安全启动参数真下发（v1.7.0）：旧版只写在 args_hint 展示文本里，
+# mcp_launch_command 根本不带，MongoDB/Supabase 等默认可写。
+# {env:NAME} 在安装/启动时用已保存的 env 值替换，缺失则拒绝启动。
+MCP_LAUNCH_ARGS = {
+    "io.github/docling-project.docling-mcp": ["--transport", "stdio"],
+    "io.github/taylorwilsdon.google-workspace-mcp":
+        ["--tool-tier", "core"],
+    "com.mongodb/mcp-server": ["--readOnly"],
+    "com.supabase/mcp-server":
+        ["--read-only", "--project-ref={env:SUPABASE_PROJECT_REF}"],
+    "io.github/chrome-devtools.chrome-devtools-mcp":
+        ["--no-usage-statistics"],
+    "io.github/glips.figma-context-mcp": ["--stdio"],
+    "com.larksuite/lark-mcp": ["mcp", "-t", "preset.light"],
+    "io.github/korotovsky.slack-mcp-server": ["--transport", "stdio"],
+    "io.github/bytebase.dbhub": ["--transport", "stdio"],
+}
+
+# 包名与可执行名不一致的条目（uvx/npx 须显式指定入口）
+MCP_EXECUTABLES = {
+    "io.github/docling-project.docling-mcp": "docling-mcp-server",
+    "io.github/kyanitelabs.kinocut": "kino",
+    "io.github/zereight.mcp-gitlab": "mcp-gitlab",
+    "io.github/chrome-devtools.chrome-devtools-mcp":
+        "chrome-devtools-mcp",
+    "ai.perplexity/mcp-server": "perplexity-mcp",
+    "com.supabase/mcp-server": "mcp-server-supabase",
+    "io.github/benborla.mcp-server-mysql": "mcp-server-mysql",
+    "io.github/weather-mcp.weather-mcp": "weather-mcp",
+}
+
+# v1.7.0 新增目录项（不堆数量，只补两个高价值缺口）：
+# DBHub（Bytebase，MIT，npm 注册表核实）多数据库统一只读查询；
+# 百度地图 MCP（百度官方，MIT）国内 POI/路线/天气。
+MCP_EXTRA += [
+("io.github/bytebase.dbhub","DBHub 多数据库查询（Bytebase）",
+ "一个入口查 PostgreSQL/MySQL/SQLite/DuckDB/MongoDB/Redis：看表结构、跑 SQL；连接串走环境变量不进命令",
+ "npm","@bytebase/dbhub","MIT","high",
+ "execute_sql 可写：必须用只读数据库账号连接（只读模式是护栏不能替代账号权限）；连接串含密码只存本机",
+ [("DBHUB_DSN","数据库连接串（如 postgres://只读账号:密码@主机:5432/库名，建议只读账号）",True,True)],
+ "npx -y @bytebase/dbhub@2.9.0 --transport stdio（DSN 走 DBHUB_DSN 环境变量）",
+ "https://github.com/bytebase/dbhub","数据库",
+ "dbhub 数据库 sql postgres mysql sqlite 查询 台账",["制作","审查"]),
+("com.baidu/baidu-map-mcp","百度地图（官方）",
+ "地点搜索、地理编码、路线规划、实时路况、天气（国内 POI 准）；需百度地图开放平台服务端 AK",
+ "npm","@baidumap/mcp-server-baidu-map","MIT","low",
+ "只读查询；地点查询外发到百度并消耗 AK 配额；坐标为 BD09，与 GPS 混用需转换",
+ [("BAIDU_MAP_API_KEY","百度地图开放平台服务端 AK（Node 版变量名无 S）",True,True)],
+ "npx -y @baidumap/mcp-server-baidu-map@1.0.5",
+ "https://github.com/baidu-maps/mcp","工业/数据",
+ "百度地图 地点 路线 导航 路况 天气 poi 选址 配送",["行政","研究","制作"]),
+]

@@ -1871,3 +1871,33 @@ input[type="checkbox"]{width:17px;height:17px;min-height:17px;accent-color:var(-
 #btn-top-update-restart{font-weight:700;white-space:nowrap}
 @media (max-width:760px){.auto-update-actions{margin-left:0;width:100%}
   .auto-update-actions .btn{flex:1}}
+
+/* v1.7.0 UI 修复：版本号不裁切、派活吸底、必填红框、响应式收口 */
+.brand-title{display:flex;align-items:center;gap:6px;flex-wrap:wrap;white-space:normal;overflow:visible}
+.brand-title>span:first-child{min-width:0;overflow-wrap:anywhere}
+.version-chip{white-space:nowrap;flex:none;overflow:visible}
+#sidebar{min-width:0}
+.dispatch-actions-sticky{position:sticky;bottom:0;background:var(--surface);padding:10px 0 4px;border-top:1px solid var(--border);z-index:2}
+.field-invalid{border-color:var(--bad)!important;box-shadow:0 0 0 3px var(--bad-soft)}
+.pool-model-chip.is-nonchat{opacity:.62;border-style:dashed}
+table{display:block;max-width:100%;overflow-x:auto}
+#topbar-actions{flex-wrap:wrap;min-width:0}
+@media(max-width:900px){
+  .brand-title{flex-wrap:wrap}
+  #topbar-actions{width:100%}
+  .grid-3{grid-template-columns:1fr}
+}
+@media(max-width:640px){
+  .brand-title{font-size:15px}
+  .version-chip{font-size:11px}
+  #topbar-actions .btn{flex:1 1 auto}
+  .dispatch-actions-sticky .btn{flex:1 1 auto}
+  .modal-card,#modal{max-width:calc(100vw - 16px)}
+  input,select,textarea{max-width:100%}
+}
+
+@media(max-width:640px){
+  #sidebar{width:100%;flex:none;flex-basis:auto}
+  .brand-title{flex-wrap:nowrap;white-space:nowrap}
+  .brand-sub{white-space:normal}
+}

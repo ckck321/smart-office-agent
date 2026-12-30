@@ -99,7 +99,9 @@ THE SOFTWARE.
 
 | 组件 | 版本（锁定后填） | 许可证 | 声明位置 |
 |---|---|---|---|
-| openpyxl（若引入） | 待填 | MIT | 本节附全文 |
+| pypdf | 7.4.2 | BSD-3-Clause | 随包内置，见第 12 节 |
+| openpyxl | 3.1.5 | MIT | 随包内置，见第 12 节 |
+| et_xmlfile | 2.0.0 | MIT | 随包内置，见第 12 节 |
 | RapidOCR / ONNX Runtime / PaddleOCR 模型（若内置） | 待填 | Apache-2.0 / MIT / Apache-2.0 | 本节附全文与 NOTICE |
 | DeerFlow 传递依赖（逐项） | 待填 | 待逐项核查 | 本节逐项附声明 |
 
@@ -185,3 +187,21 @@ server.json），不复制外部技能或服务器代码。
   wheel 内含其 LICENSE 文件（pip-26.3.1.dist-info/licenses/），
   随包分发勿删除。pip 内置 vendored 依赖适用各自许可证，
   见 wheel 内 pip/_vendor 各包的许可证文件。
+
+
+## 12. v1.7.0 随包内置与目录新增（2026-12-30 官方源核实）
+
+随 Windows 便携包分发（固定版本+SHA256 从 PyPI 官方文件入包，
+许可证全文在各包 dist-info 内随包保留）：
+- pypdf 7.4.2，BSD-3-Clause，PDF 文本提取。
+- openpyxl 3.1.5，MIT，XLSX 读写；依赖 et_xmlfile 2.0.0，MIT。
+
+不随包、软件内确认后从官方源隔离安装/目录登记：
+- python-pptx 1.0.2，MIT（能力包，依赖 Pillow/XlsxWriter/lxml/
+  typing-extensions 隔离安装）。
+- DBHub（@bytebase/dbhub 2.9.0），MIT，MCP 目录项；须用只读
+  数据库账号连接，只读模式不能替代账号权限。
+- 百度地图 MCP（@baidumap/mcp-server-baidu-map 1.0.5），MIT，
+  MCP 目录项；坐标为 BD09，与 WGS84/GCJ02 混用需转换。
+MCP 目录其余条目版本已逐项锁定并在软件内标注许可证；
+AGPL/GPL 条目不自动安装，须用户确认。

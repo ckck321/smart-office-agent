@@ -37,6 +37,8 @@ const TEMPLATE_FALLBACK = {
     deliverables: ["研究报告（带引用）", "来源清单"] },
 };
 const PROVIDER_PRESETS = {
+  amd: { base_url: "https://developer.amd.com.cn/radeon/api/v1", model: "DeepSeek-V4-Flash",
+    note: "AMD Radeon Cloud · Token Factory：已有账号登录 developer.amd.com.cn，进 Token Factory 复制 rc- 开头 Key 填下面即可；先到「积分与用量」兑换任意额度积分一次才能建 Key。免费基础档每日重置，模型名以拉取列表为准；免费层不要跑敏感内容。" },
   deepseek: { base_url: "https://api.deepseek.com", model: "deepseek-flash",
     note: "DeepSeek 官方平台 platform.deepseek.com 创建 Key；模型 deepseek-flash（旧名 deepseek-chat 已下线）；闲时输入 ¥1/输出 ¥4 每百万 token，高峰（工作日 9–12、14–18 点）翻倍，晚上和周末跑活半价。" },
   doubao: { base_url: "https://ark.cn-beijing.volces.com/api/v3", model: "",
@@ -554,6 +556,14 @@ const VIEW_TITLES = {
 function showView(view) {
   if (view === "modelpool") {
     showView("setup");
+    // 模型池是设置页内的卡片：导航高亮与标题仍显示「模型池」，
+    // 不让用户以为点错了页（旧版高亮跳到首次向导、标题也变了）
+    state.view = "modelpool";
+    $$("#main-nav .nav-item").forEach((el) => {
+      el.classList.toggle("active", el.dataset.view === "modelpool");
+    });
+    $("#page-title").textContent = VIEW_TITLES.modelpool[0];
+    $("#page-subtitle").textContent = VIEW_TITLES.modelpool[1];
     const card = document.getElementById("model-pool-card");
     if (card) { card.open = true; card.dataset.userToggled = "1";
       setTimeout(() => card.scrollIntoView({ behavior: "smooth" }), 60); }
@@ -3770,7 +3780,7 @@ async function openDispatch(prefillLineId, prefillRole) {
       <label>任务标题（可留空，自动用目的第一句）<input id="dispatch-title" placeholder="例如 整理本月发票台账"></label>
       <label>任务目的 / 要求 *
         <span class="dispatch-purpose-wrap">
-          <textarea id="dispatch-purpose" rows="5" maxlength="5000"
+          <textarea id="dispatch-purpose" rows="5" maxlength="5000" required aria-required="true"
             placeholder="写清要达成什么目的、有什么要求。例如：把上传的 30 张发票整理成台账，金额对不上的单独列出来说明原因。"></textarea>
           <button type="button" class="btn btn-small" id="dispatch-voice"
             ${voiceSupported ? "" : "disabled"}>${icon("mic")} 语音输入</button>
@@ -3817,7 +3827,9 @@ async function openDispatch(prefillLineId, prefillRole) {
       </div>
       </details>
       <div id="dispatch-result" aria-live="polite"></div>
-      <div class="form-actions">
+      <label class="switch-row"><span>敏感任务（含客户/合同/财务资料时打开：只走主力模型，不走免费层；不打开也会按内容自动判定）</span>
+        <input type="checkbox" id="dispatch-sensitive"></label>
+      <div class="form-actions dispatch-actions-sticky">
         <button type="button" class="btn" id="dispatch-clear-draft">清空草稿</button>
         <button type="button" class="btn" id="dispatch-cancel">先不派了（草稿自动保存）</button>
         <button type="submit" class="btn btn-primary" id="dispatch-submit">派活（进入岗位队列）</button>
@@ -4071,11 +4083,17 @@ async function openDispatch(prefillLineId, prefillRole) {
     stopVoice();
     const purpose = $id("dispatch-purpose").value.trim();
     let title = $id("dispatch-title").value.trim();
-    if (!purpose && !title) {
-      toast("请先写清任务目的（打字或语音都可以）。");
-      $id("dispatch-purpose").focus();
+    if (!purpose) {
+      const box = $id("dispatch-purpose");
+      box.classList.add("field-invalid");
+      box.setAttribute("aria-invalid", "true");
+      toast("任务目的是必填项：请先写清要做什么（打字或语音都可以）。");
+      box.scrollIntoView({ behavior: "smooth", block: "center" });
+      box.focus();
       return;
     }
+    $id("dispatch-purpose").classList.remove("field-invalid");
+    $id("dispatch-purpose").removeAttribute("aria-invalid");
     if (!title) title = purpose.split(/[。\n]/)[0].slice(0, 60);
     const budgetRaw = $id("dispatch-budget").value;
     const budget = budgetRaw === "" ? null : Number(budgetRaw);
@@ -4115,6 +4133,8 @@ async function openDispatch(prefillLineId, prefillRole) {
             budget_cny: budget,
             deliverable_format: $id("dispatch-format").value,
             auto_split: autoSplit,
+            sensitive: !!($id("dispatch-sensitive") &&
+              $id("dispatch-sensitive").checked),
           },
         });
       const line = lines.find((l) => String(l.id) === String(lid));
@@ -4873,7 +4893,7 @@ function lwStepBody() {
     <div class="form-actions">
       <button type="button" class="btn" id="lw2-step-add">＋ 加一步</button>
       <button type="button" class="btn" id="lw2-step-voice"
-        ${speechRecognitionCtor() ? "" : "disabled"}>" + icon("mic") + " 语音说流程</button>
+        ${speechRecognitionCtor() ? "" : "disabled"}>${icon("mic")} 语音说流程</button>
       <span class="muted small-note" id="lw2-voice-status"></span>
     </div>`;
   if (lw2.step === 3) return `
@@ -5865,7 +5885,10 @@ function bindEvents() {
     if (fold) fold.open = ev.target.value === "custom";
     if (f.allow_local && ev.target.value !== "custom") f.allow_local.checked = false;
   });
-  applyPreset("custom", $("#form-check-model").base_url, $("#form-check-model").model,
+  // 首次向导默认 AMD 预设：地址/模型/说明一次填好，只需粘贴 Key
+  const presetSel = $("#model-preset");
+  applyPreset(presetSel ? presetSel.value : "custom",
+    $("#form-check-model").base_url, $("#form-check-model").model,
     $("#model-preset-note"));
   $("#form-check-model").addEventListener("submit", wizardCheckAndSave);
   $("#setup-new-line-template").addEventListener("change", updateTemplatePreviews);
@@ -6199,9 +6222,12 @@ function renderModelPool() {
   document.getElementById("model-pool-entries").innerHTML = entries.length
     ? entries.map(e => {
       const models = e.available_models || [];
+      const chatModels = models.filter(m => m.chat_capable !== false);
+      const nonChatCount = models.length - chatModels.length;
       const lockOptions = ['<option value="">自动调配（不锁定）</option>']
-        .concat(models.map(m =>
-          `<option value="${esc(m.id)}"${e.locked_model === m.id ? " selected" : ""}>锁定：${esc(m.id)}</option>`));
+        .concat(models.map(m => m.chat_capable === false
+          ? `<option value="" disabled>非对话模型（不参与调配）：${esc(m.id)}</option>`
+          : `<option value="${esc(m.id)}"${e.locked_model === m.id ? " selected" : ""}>锁定：${esc(m.id)}</option>`));
       if (e.locked_model && !models.some(m => m.id === e.locked_model)) {
         lockOptions.push(`<option value="${esc(e.locked_model)}" selected>锁定：${esc(e.locked_model)}（不在已拉取列表）</option>`);
       }
@@ -6213,16 +6239,19 @@ function renderModelPool() {
           ${e.allow_local ? '<span class="tag tag-info">本地/内网</span>' : ""}
           ${e.locked_model ? `<span class="tag tag-warn">已锁定 ${esc(e.locked_model)}</span>` : '<span class="tag tag-ok">自动调配</span>'}
           <span class="tag ${e.models_count ? "tag-ok" : "tag-gray"}">可用模型 ${e.models_count || 0} 个</span>
+          ${nonChatCount ? `<span class="tag tag-warn">非对话 ${nonChatCount} 个已排除</span>` : ""}
         </div>
         <p class="pool-entry-meta">配置模型 <span class="mono">${esc(e.model)}</span> · Key ${esc(e.api_key_masked || "未填")}
           · 今日 ${e.usage_today.requests} 次 / ${e.usage_today.tokens} token${e.remaining_requests_est != null ? `，剩约 ${e.remaining_requests_est} 次` : ""}
+          · 今日成本 ${e.kind === "free" ? "¥0（免费层）" : ("¥" + Number(e.usage_today.cost_cny || 0).toFixed(4))}${e.usage_today.cost_unknown_requests ? `（另有 ${e.usage_today.cost_unknown_requests} 次未填单价，成本未知）` : ""}
           · 敏感任务${e.allow_sensitive ? "可跑（主力）" : "不跑"}
           ${e.models_fetched_at ? `· 模型列表拉取于 ${esc(e.models_fetched_at)}` : "· 尚未拉取模型列表（填 Key 后自动拉取，或点刷新）"}
           ${e.last_error ? `<br><span class="warn-text">${esc(e.last_error)}</span>` : ""}
           ${e.models_error ? `<br><span class="warn-text">模型列表：${esc(e.models_error)}</span>` : ""}</p>
         ${models.length ? `<details><summary>可用模型列表（${models.length} 个，自动调配从中选）</summary>
           <div class="pool-model-chips">${models.map(m =>
-            `<span class="pool-model-chip${e.locked_model === m.id ? " is-locked" : ""}">${esc(m.id)}</span>`).join("")}</div></details>` : ""}
+            `<span class="pool-model-chip${e.locked_model === m.id ? " is-locked" : ""}${m.chat_capable === false ? " is-nonchat" : ""}">${esc(m.id)}${m.chat_capable === false ? " · 非对话" : ""}</span>`).join("")}</div>
+          ${nonChatCount ? '<p class="muted small-note">带「非对话」的是文档解析/语音/图像等模型，自动调配不会把对话任务派给它们。</p>' : ""}</details>` : ""}
         <div class="pool-entry-actions">
           <button type="button" class="btn btn-small" data-pool-refresh="${esc(e.id)}">刷新可用模型</button>
           <label>锁定模型 <select data-pool-lock="${esc(e.id)}">${lockOptions.join("")}</select></label>
@@ -6287,6 +6316,8 @@ function renderModelPool() {
       f.elements.priority.value = e.priority;
       f.elements.daily_request_cap.value = e.daily_request_cap;
       f.elements.daily_token_cap.value = e.daily_token_cap;
+      if (f.elements.price_input_cny_per_m) f.elements.price_input_cny_per_m.value = e.price_input_cny_per_m || 0;
+      if (f.elements.price_output_cny_per_m) f.elements.price_output_cny_per_m.value = e.price_output_cny_per_m || 0;
       f.elements.allow_sensitive.checked = !!e.allow_sensitive;
       if (f.elements.allow_local) {
         f.elements.allow_local.checked = !!e.allow_local;
@@ -6355,10 +6386,12 @@ document.addEventListener("DOMContentLoaded", () => {
       poolData = await api("POST", "/api/model-pool/entries", {
         id: f.id.value, provider_key: f.provider_key.value,
         name: f.name.value, kind: f.kind.value, base_url: f.base_url.value,
-        model: f.model.value, api_key: f.api_key.value,
+        model: f.model.value.trim(), api_key: f.api_key.value.trim(),
         priority: Number(f.priority.value || 50),
         daily_request_cap: Number(f.daily_request_cap.value || 0),
         daily_token_cap: Number(f.daily_token_cap.value || 0),
+        price_input_cny_per_m: Number((f.price_input_cny_per_m || {}).value || 0),
+        price_output_cny_per_m: Number((f.price_output_cny_per_m || {}).value || 0),
         allow_sensitive: f.allow_sensitive.checked,
         allow_local: !!(f.allow_local && f.allow_local.checked),
       });
@@ -7720,7 +7753,7 @@ function renderUpdateJob(job) {
     text = $("#update-progress-text");
   if (!wrap || !job) return;
   const active = ["checking", "downloading", "verifying"].includes(job.status);
-  wrap.hidden = !(active || job.status === "restart_required");
+  wrap.hidden = !(active || ["restart_required", "hot_ready"].includes(job.status));
   if (bar) bar.style.width = (job.percent || 0) + "%";
   if (text) text.textContent = job.error ? ("更新失败：" + job.error)
     : [job.stage, job.message].filter(Boolean).join(" · ");
@@ -7732,26 +7765,41 @@ function renderAutoUpdateStrip(data, job) {
   if (!strip) return;
   const pending = data && data.pending;
   const active = job && ["checking", "downloading", "verifying"].includes(job.status);
-  const ready = pending || (job && job.status === "restart_required");
+  const ready = pending || (job && ["restart_required", "hot_ready"].includes(job.status));
+  const tier = (pending && pending.tier) || (job && job.tier) || "B";
+  const hotReady = ready && tier === "A";
   const auth = data && data.auto && data.auto.auth_required;
   const failed = !ready && data && data.last_result && !data.last_result.ok
     && data.last_result.message;
   const key = ready ? ("ready:" + ((pending && pending.version) || job.version || ""))
     : failed ? ("failed:" + (data.last_result.at || "")) : auth ? "auth" : active ? "active" : "";
   const topRestart = $("#btn-top-update-restart");
-  if (topRestart) topRestart.hidden = !ready;
+  if (topRestart) {
+    topRestart.hidden = !ready;
+    topRestart.textContent = hotReady ? "不关窗口热升级" : "立即重启更新";
+    topRestart.dataset.hot = hotReady ? "1" : "";
+  }
   if (!key || key === autoUpdateDismissed) { strip.hidden = true; return; }
   strip.hidden = false;
   const title = $("#auto-update-title"), msg = $("#auto-update-message");
   const restart = $("#btn-auto-update-restart");
   const wrap = $("#auto-update-progress-wrap"), bar = $("#auto-update-progress-bar");
   if (ready) {
-    title.textContent = "新版已准备好，重启自动更新";
-    msg.textContent = ((data.summary && data.summary.message) ||
-      (((pending && pending.version) || job.version || "") +
+    title.textContent = hotReady
+      ? "小更新已准备好，可不关窗口热升级"
+      : "新版已准备好，需重开一次完成更新";
+    msg.textContent = ((data && data.summary && data.summary.message) ||
+      (job && job.message) ||
+      (((pending && pending.version) || (job && job.version) || "") +
       " 已自动下载校验完成")) +
-      "。点本横幅右侧「立即重启更新」，或下次打开自动完成；数据与知识库保留。";
-    if (restart) restart.hidden = false;
+      (hotReady
+        ? " 点右侧按钮即可：窗口不关，后端短暂重启后界面自动刷新；失败自动回滚，数据与知识库保留。"
+        : " 这一版含桌面程序变更，需重开一次：点右侧按钮自动重启完成，或下次打开自动完成；数据与知识库保留。之后的小更新可热升级。");
+    if (restart) {
+      restart.hidden = false;
+      restart.textContent = hotReady ? "不关窗口热升级" : "立即重启更新";
+      restart.dataset.hot = hotReady ? "1" : "";
+    }
     if (wrap) wrap.hidden = true;
   } else if (failed) {
     title.textContent = "上次更新未完成";
@@ -7778,15 +7826,19 @@ async function loadUpdateStatus() {
     const data = await api("GET", "/api/update/status");
     const repo = $("#update-repo");
     if (repo && data.config) repo.value = data.config.repo || "";
-    const tokenLink = $("#btn-update-token-link");
-  if (tokenLink) tokenLink.addEventListener("click", () => {
-    window.open("https://github.com/settings/personal-access-tokens/new?name=smart-office-agent-update", "_blank", "noopener");
-  });
-  const autoBox = $("#update-auto");
+    const autoBox = $("#update-auto");
     if (autoBox && data.config) autoBox.checked = data.config.auto_update !== false;
     const guide = $("#update-token-guide");
     if (guide) guide.classList.toggle("token-guide-alert",
       !!(data.auto && data.auto.auth_required));
+    const statsLine = $("#update-stats-line");
+    if (statsLine && data.stats) {
+      statsLine.textContent = data.stats.success_rate_label +
+        (data.stats.hot_successes
+          ? `，其中热升级成功 ${data.stats.hot_successes} 次` : "") +
+        (data.stats.last_version
+          ? `；最近一次更新到 ${data.stats.last_version}` : "");
+    }
     renderUpdateJob(data.job);
     renderAutoUpdateStrip(data, data.job);
     if (data.pending) {
@@ -7848,7 +7900,7 @@ function bindUpdateCenter() {
     } finally { check.disabled = false; }
   });
   if (install) install.addEventListener("click", async () => {
-    if (!confirm("下载新版本并准备更新？下载后关闭重开自动完成，数据与知识库保留。")) return;
+    if (!confirm("下载新版本并准备更新？小更新可不关窗口热升级，含桌面程序变更的需重开一次，横幅会说明；数据与知识库保留。")) return;
     install.disabled = true;
     try {
       renderUpdateJob(await api("POST", "/api/update/install", {confirm: true}));
@@ -7879,35 +7931,43 @@ function bindUpdateCenter() {
   const restartBtns = [$("#btn-auto-update-restart"),
     $("#btn-top-update-restart")].filter(Boolean);
   restartBtns.forEach((restartBtn) => restartBtn.addEventListener("click", async () => {
-    // 即时反馈：按钮变「正在重启…」+ 横幅提示，绝不点了像没反应。
+    const hot = restartBtn.dataset.hot === "1";
+    // 即时反馈：按钮变状态文案 + 横幅提示，绝不点了像没反应。
     restartBtns.forEach((b) => {
       b.disabled = true;
       if (!b.dataset.oldText) b.dataset.oldText = b.textContent;
-      b.textContent = "正在重启更新…";
+      b.textContent = hot ? "正在热升级…" : "正在重启更新…";
     });
     const stripMsg = $("#auto-update-message");
-    if (stripMsg) stripMsg.textContent =
-      "正在重启并自动更新，窗口马上会关掉重开，数据与知识库保留…";
-    toast("正在重启并自动更新…");
+    if (stripMsg) stripMsg.textContent = hot
+      ? "正在热升级：窗口不关，后端短暂重启后界面自动刷新，数据与知识库保留…"
+      : "正在重启并自动更新，窗口马上会关掉重开，数据与知识库保留…";
+    toast(hot ? "正在热升级（不关窗口）…" : "正在重启并自动更新…");
     try {
-      const r = await api("POST", "/api/update/restart", {},
+      const r = await api("POST",
+        hot ? "/api/update/hot-apply" : "/api/update/restart", {},
         {timeoutMs: 10000});
       toast(r.message || "正在重启自动更新…");
       if (stripMsg) stripMsg.textContent = r.message ||
         "正在重启并自动更新…";
-      // 10 秒后窗口还在，说明启动器没响应：白话兜底并恢复按钮。
+      // 10 秒后还没完成：白话兜底并恢复按钮（热升级界面会自动刷新，
+      // 若没刷新多半是旧启动器不认热升级，重启一次即可）。
       setTimeout(() => {
         restartBtns.forEach((b) => {
-          b.disabled = false; b.textContent = "再试一次重启更新";
+          b.disabled = false;
+          b.textContent = hot ? "再试一次热升级" : "再试一次重启更新";
         });
-        const m = "窗口还没重开：请直接关闭软件窗口再重新打开，" +
-          "下次启动会自动完成更新，数据与知识库保留。";
+        const m = hot
+          ? "界面还没自动刷新：请关闭软件窗口再重新打开，这次更新会在启动时自动完成，数据与知识库保留。"
+          : "窗口还没重开：请直接关闭软件窗口再重新打开，" +
+            "下次启动会自动完成更新，数据与知识库保留。";
         if (stripMsg) stripMsg.textContent = m;
         showBanner(m, "warn");
         toast(m);
       }, 10000);
     } catch (e) {
-      const m = "重启更新失败：" + fmtValue(e.message) +
+      const m = (hot ? "热升级未完成：" : "重启更新失败：") +
+        fmtValue(e.message) +
         "。可直接关闭软件窗口再重新打开，下次启动会自动完成更新。";
       toast(m); showBanner(m, "warn");
       if (stripMsg) stripMsg.textContent = m;

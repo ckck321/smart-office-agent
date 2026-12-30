@@ -117,6 +117,19 @@ func consumeRestartRequest() bool {
 	return true
 }
 
+func hotRequestPath() string {
+	return filepath.Join(exeRoot, "update-hot-request.json")
+}
+
+// consumeHotRequest 检测并消费后端写的 TierA 热升级请求。
+func consumeHotRequest() bool {
+	if _, err := os.Stat(hotRequestPath()); err != nil {
+		return false
+	}
+	_ = os.Remove(hotRequestPath())
+	return true
+}
+
 // relaunchForUpdate 停后端后重新拉起 exe，新进程启动时
 // applyPendingUpdate 自动完成替换（保留 data/knowledge，失败回滚）。
 func relaunchForUpdate(b *backend) {
@@ -873,6 +886,35 @@ func main() {
 			if consumeRestartRequest() {
 				w.Dispatch(func() { w.Terminate() })
 				return
+			}
+			if consumeHotRequest() {
+				// TierA 热升级：窗口不关。停后端→换 Python/static
+				// 文件→重启后端→界面自动刷新；失败回滚并重启旧后端。
+				logLine("收到热升级请求，窗口不关只重启后端")
+				if b := backendPtr.Load(); b != nil {
+					b.stop()
+					b.cmd = nil
+				}
+				applied, hotErr := applyHotUpdate()
+				if hotErr != nil {
+					logLine("热升级未完成（已回滚）：%v", hotErr)
+				} else if applied {
+					logLine("热升级文件替换完成，重启后端")
+				}
+				killResidualBackends()
+				b, err := startBackend(internal, pythonw, runPy)
+				if err != nil {
+					logLine("热升级后后端重启失败：%v", err)
+					w.Dispatch(func() {
+						w.Navigate("data:text/html;charset=utf-8," +
+							url.PathEscape(errorHTML(
+								"热升级后后端重启失败："+err.Error()+
+									"<br>资料与知识库保留。关闭窗口后重新双击可恢复；仍不行运行 _internal 里的一键修复。")))
+					})
+					continue
+				}
+				backendPtr.Store(b)
+				w.Dispatch(func() { w.Navigate(b.bootstrapURL()) })
 			}
 		}
 	}()

@@ -17,7 +17,7 @@ class StartupHang166(unittest.TestCase):
      except urllib.error.HTTPError as e: health=json.load(e)
      except Exception: time.sleep(.2); continue
      break
-    self.assertIsNotNone(health); self.assertEqual(health['version'],'1.6.7'); self.assertIn('stage',health)
+    self.assertIsNotNone(health); self.assertEqual(health['version'],'1.7.0'); self.assertIn('stage',health)
     # release lock, eventually ready (deferred migration)
     time.sleep(8); c.rollback(); c.close()
     deadline=time.time()+20

@@ -169,7 +169,8 @@ class TestBuildScriptPins(unittest.TestCase):
             self.assertNotIn(banned, joined)
         self.assertIn("LICENSE", bp.VENDOR_KEEP_FILES)
         usage = bp.usage_text()
-        self.assertIn("先关软件，再覆盖", usage)
+        self.assertIn("不关窗口热升级", usage)
+        self.assertIn("需重启一次", usage)
         self.assertIn("准备DeerFlow执行环境.bat", usage)
 
     def test_launcher_hardening_markers(self):

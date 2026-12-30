@@ -234,3 +234,184 @@ func TestStaleUpdateLockOwnerDeadCleared(t *testing.T) {
 	}
 	unlock()
 }
+
+func TestPreservedNamesCaseInsensitive(t *testing.T) {
+	for _, name := range []string{"data", "Data", "DATA", "knowledge",
+		"Knowledge", "KNOWLEDGE", "update-hot-request.json",
+		"UPDATE-STATS.JSON"} {
+		if !isPreservedName(name) {
+			t.Fatalf("%s must be preserved", name)
+		}
+	}
+	if isPreservedName("_internal") || isPreservedName(exeName) {
+		t.Fatal("program files must not be preserved")
+	}
+}
+
+func TestTierAPathClassification(t *testing.T) {
+	for _, p := range []string{"_internal/app/server.py",
+		"_internal/static/app.js", "_internal/docs/API.md",
+		"_internal/run.py", "使用说明.txt"} {
+		if !isTierAPath(p) {
+			t.Fatalf("%s should be TierA", p)
+		}
+	}
+	for _, p := range []string{exeName, "_internal/runtime/pythonw.exe",
+		"_internal/vendor/deer-flow/x.py"} {
+		if isTierAPath(p) {
+			t.Fatalf("%s should be TierB", p)
+		}
+	}
+}
+
+func TestRetryEscapeQuarantinesManifest(t *testing.T) {
+	root := setupRoot(t)
+	makeUpdateZip(t, root, "9.9.9", "")
+	manifestPath := filepath.Join(root, "update-pending.json")
+	data, _ := os.ReadFile(manifestPath)
+	var m updateManifest
+	if json.Unmarshal(data, &m) != nil {
+		t.Fatal("manifest parse")
+	}
+	m.Attempts = maxUpdateAttempts
+	m.LastError = "boom"
+	if err := writeJSONAtomic(manifestPath, m); err != nil {
+		t.Fatal(err)
+	}
+	if applyPendingUpdate() {
+		t.Fatal("exhausted update must not relaunch")
+	}
+	if _, err := os.Stat(manifestPath); !os.IsNotExist(err) {
+		t.Fatal("pending must be quarantined so old version opens")
+	}
+	if _, err := os.Stat(filepath.Join(root,
+		"update-pending.disabled.json")); err != nil {
+		t.Fatal("quarantined manifest missing")
+	}
+	if err := validateProgramTree(root, appVersion); err != nil {
+		t.Fatalf("old tree damaged: %v", err)
+	}
+}
+
+func TestExtractRejectsCaseCollision(t *testing.T) {
+	root := setupRoot(t)
+	zipPath := filepath.Join(root, "collision.zip")
+	f, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	for _, name := range []string{"pkg/Data/x.txt", "pkg/data/x.txt"} {
+		w, _ := zw.Create(name)
+		_, _ = w.Write([]byte("x"))
+	}
+	_ = zw.Close()
+	_ = f.Close()
+	if _, err := extractUpdate(zipPath,
+		filepath.Join(root, "out")); err == nil {
+		t.Fatal("case-colliding zip must be rejected")
+	}
+}
+
+func TestHotUpdateTierAOnly(t *testing.T) {
+	root := setupRoot(t)
+	// 暂存包：只改 app/server.py 与 version.py，exe/runtime 不变
+	stage := filepath.Join(root, "hot-src")
+	writeTree(t, stage, appVersion)
+	if err := os.WriteFile(filepath.Join(stage, "_internal", "app",
+		"server.py"), []byte("server-v2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stage, "_internal", "app",
+		"version.py"), []byte("VERSION = \"9.9.9\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	zipPath := filepath.Join(root, ".update", "update-v9.9.9.zip")
+	if err := os.MkdirAll(filepath.Dir(zipPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	err = filepath.Walk(stage, func(p string, info os.FileInfo,
+		err error) error {
+		if err != nil || info.IsDir() {
+			return err
+		}
+		rel, _ := filepath.Rel(stage, p)
+		w, err := zw.Create(filepath.ToSlash(
+			filepath.Join("智能办公室Agent-Windows便携版", rel)))
+		if err != nil {
+			return err
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		_, err = w.Write(data)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = zw.Close()
+	_ = f.Close()
+	_ = os.RemoveAll(stage)
+	raw, _ := os.ReadFile(zipPath)
+	sum := sha256.Sum256(raw)
+	manifest := updateManifest{Version: "v9.9.9",
+		Zip:    ".update/update-v9.9.9.zip",
+		Sha256: hex.EncodeToString(sum[:]), Tier: "A",
+		HotUpgrade: true}
+	if err := writeJSONAtomic(filepath.Join(root,
+		"update-pending.json"), manifest); err != nil {
+		t.Fatal(err)
+	}
+	applied, err := applyHotUpdate()
+	if err != nil || !applied {
+		t.Fatalf("hot update failed: applied=%v err=%v", applied, err)
+	}
+	if got := treeVersion(root); got != "9.9.9" {
+		t.Fatalf("version=%s want 9.9.9", got)
+	}
+	b, _ := os.ReadFile(filepath.Join(root, "_internal", "app",
+		"server.py"))
+	if string(b) != "server-v2" {
+		t.Fatal("server.py not hot-swapped")
+	}
+	for _, d := range []string{"data", "knowledge"} {
+		b, err := os.ReadFile(filepath.Join(root, d, "keep.txt"))
+		if err != nil || string(b) != d+"-keep" {
+			t.Fatalf("%s not preserved by hot update", d)
+		}
+	}
+	statsRaw, err := os.ReadFile(filepath.Join(root,
+		"update-stats.json"))
+	if err != nil {
+		t.Fatal("update stats not recorded")
+	}
+	var stats map[string]any
+	_ = json.Unmarshal(statsRaw, &stats)
+	if stats["hot_successes"] != float64(1) {
+		t.Fatalf("hot_successes=%v want 1", stats["hot_successes"])
+	}
+}
+
+func TestHotUpdateRejectsTierB(t *testing.T) {
+	root := setupRoot(t)
+	makeUpdateZip(t, root, "9.9.9", "")
+	manifestPath := filepath.Join(root, "update-pending.json")
+	data, _ := os.ReadFile(manifestPath)
+	var m updateManifest
+	_ = json.Unmarshal(data, &m)
+	m.Tier = "B"
+	_ = writeJSONAtomic(manifestPath, m)
+	if applied, err := applyHotUpdate(); applied || err == nil {
+		t.Fatal("TierB must not hot upgrade")
+	}
+	if err := validateProgramTree(root, appVersion); err != nil {
+		t.Fatal(err)
+	}
+}

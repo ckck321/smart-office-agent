@@ -91,6 +91,7 @@ RESOURCE_DIR_RE = re.compile(
     r"font|navigation|transition)(-|$)")
 
 _lock = threading.Lock()
+_wal_ready_paths = set()  # 已设 WAL 的库路径（读路径免重复 DDL）
 _scan_state = {"running": False, "paused": False, "cancelled": False,
                "source_id": "", "total": 0, "done": 0, "scanned": 0,
                "added": 0, "updated": 0, "skipped": 0,
@@ -117,12 +118,56 @@ def _now():
     return datetime.now().isoformat(timespec="seconds")
 
 
-def ocr_available():
+_ocr_path_lock = threading.Lock()
+
+
+def _ocr_env_dirs(data_root=None):
+    """OCR 能力包隔离安装目录（capability_env/rapidocr）。
+
+    v1.7.0 修复：能力包 pip --target 装到 data/capability_env/rapidocr，
+    旧版知识库直接 import rapidocr_onnxruntime，隔离目录不在 sys.path，
+    装了也永远判定未装、图片永远待 OCR。这里把隔离目录纳入查找。
+    """
+    dirs = []
+    roots = []
+    if data_root:
+        roots.append(Path(data_root))
+    env_root = os.environ.get("MLA_DATA_DIR") or os.environ.get("MLA_DATA_ROOT")
+    if env_root:
+        roots.append(Path(env_root))
+    for root in roots:
+        d = root / "capability_env" / "rapidocr"
+        if d.is_dir():
+            dirs.append(d)
+    return dirs
+
+
+def _import_rapidocr(data_root=None):
     try:
-        import rapidocr_onnxruntime  # noqa: F401
-        return True
+        from rapidocr_onnxruntime import RapidOCR
+        return RapidOCR
     except ImportError:
-        return False
+        pass
+    with _ocr_path_lock:
+        added = []
+        for d in _ocr_env_dirs(data_root):
+            if str(d) not in sys.path:
+                sys.path.insert(0, str(d))
+                added.append(str(d))
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+            return RapidOCR
+        except ImportError:
+            return None
+        finally:
+            # 已 import 的模块留在 sys.modules；路径可撤，避免污染全局查找
+            for d in added:
+                if d in sys.path:
+                    sys.path.remove(d)
+
+
+def ocr_available(data_root=None):
+    return _import_rapidocr(data_root) is not None
 
 
 def _make_thumbnail(root, stored_path, sha, ext):
@@ -168,8 +213,8 @@ def _get_absorb_settings(data_root):
             "auto_interval_seconds": interval,
             "smart_exclude": smart,
             "smart_exclude_label": "智能排除 SDK/缓存/依赖（默认开）",
-            "ocr_available": ocr_available(),
-            "ocr_hint": "" if ocr_available() else
+            "ocr_available": ocr_available(data_root),
+            "ocr_hint": "" if ocr_available(data_root) else
             "图片先快速入库，文字待 OCR：到能力包库一键安装"
             "「本地 OCR（RapidOCR）」后补识别，不阻塞吸收"}
 
@@ -453,6 +498,13 @@ CREATE TABLE IF NOT EXISTS sources(
   last_result TEXT DEFAULT '', created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS kb_settings(
   key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(doc_id, idx);
+CREATE INDEX IF NOT EXISTS idx_docs_updated ON docs(updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_docs_category ON docs(category, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_docs_status ON docs(status);
+CREATE INDEX IF NOT EXISTS idx_docs_sha ON docs(sha256);
+CREATE INDEX IF NOT EXISTS idx_docs_source_path ON docs(source_path);
+CREATE INDEX IF NOT EXISTS idx_docs_stored ON docs(stored_name);
 """
 
 
@@ -559,13 +611,18 @@ def _connect_db(db_path, timeout=3.0):
     conn = sqlite3.connect(str(db_path), timeout=timeout)
     conn.row_factory = sqlite3.Row
     conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
-    try:
-        mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()
-        if mode and str(mode[0]).lower() == "wal":
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute("PRAGMA wal_autocheckpoint=1000")
-    except sqlite3.Error:
-        pass  # exFAT/特殊移动介质不支持 WAL 时靠 busy_timeout+重试
+    # journal_mode=WAL 是写操作：同一库本进程只设一次，读路径不再
+    # 每次抢写锁（吸收批量事务期间打开知识库页不再 locked）。
+    wal_key = str(db_path)
+    if wal_key not in _wal_ready_paths:
+        try:
+            mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+            if mode and str(mode[0]).lower() == "wal":
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA wal_autocheckpoint=1000")
+            _wal_ready_paths.add(wal_key)
+        except sqlite3.Error:
+            pass  # exFAT/特殊移动介质不支持 WAL 时靠 busy_timeout+重试
     conn.execute("PRAGMA temp_store=MEMORY")
     return conn
 
@@ -583,7 +640,13 @@ def _schema_current(conn):
         doc_cols = {r[1] for r in conn.execute("PRAGMA table_info(docs)")}
         src_cols = {r[1] for r in conn.execute(
             "PRAGMA table_info(sources)")}
-        return {"thumb_name", "kind"} <= doc_cols and "scope" in src_cols
+        indexes = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='index'")}
+        need_idx = {"idx_chunks_doc", "idx_docs_updated",
+                    "idx_docs_category", "idx_docs_status", "idx_docs_sha",
+                    "idx_docs_source_path", "idx_docs_stored"}
+        return ({"thumb_name", "kind"} <= doc_cols and "scope" in src_cols
+                and need_idx <= indexes)
     except sqlite3.Error:
         return False
 
@@ -853,35 +916,76 @@ def _extract_office(ext, data):
 
 
 def _extract_pdf(data):
+    """PDF 文本提取：优先内置 pypdf（v1.7.0 随包），兜底流解析。
+
+    兜底解析绝不用跨整个二进制的正则（旧版 stream(.*?)endstream +
+    嵌套量词在数十 MB 扫描件上可长时间回溯卡死）：改线性扫描定位
+    stream/endstream，单流解压与文本算子都有硬上限，超限截断标注。
+    """
     try:
-        from pypdf import PdfReader  # 可选依赖，装了就用
+        from pypdf import PdfReader  # v1.7.0 起随包内置（BSD-3-Clause）
         reader = PdfReader(io.BytesIO(data))
-        return "\n".join((p.extract_text() or "")
-                         for p in reader.pages[:MAX_PDF_PAGES])
+        return "\n".join((pg.extract_text() or "")
+                         for pg in reader.pages[:MAX_PDF_PAGES])
     except ImportError:
         pass
-    # 内置兜底：解压 FlateDecode 流，取 Tj/TJ 文本算子
-    out = []
-    for m in re.finditer(rb"stream\r?\n(.*?)endstream", data, re.S):
-        raw = m.group(1)
+    except Exception:  # noqa: BLE001 损坏 PDF 走兜底，不让吸收卡死
+        pass
+    out, pos, total = [], 0, 0
+    max_stream = 8 * 1024 * 1024
+    while total < MAX_EXTRACT_CHARS:
+        start = data.find(b"stream", pos)
+        if start < 0:
+            break
+        body_start = start + 6
+        if data[body_start:body_start + 2] == b"\r\n":
+            body_start += 2
+        elif data[body_start:body_start + 1] in (b"\n", b"\r"):
+            body_start += 1
+        end = data.find(b"endstream", body_start,
+                        body_start + max_stream + 64)
+        if end < 0:
+            break
+        raw = data[body_start:end].rstrip(b"\r\n")
+        pos = end + 9
+        if len(raw) > max_stream:
+            continue
         try:
             raw = zlib.decompress(raw)
         except zlib.error:
             continue
-        for t in re.findall(rb"\((?:\\.|[^()\\])*)\)\s*Tj", raw):
-            out.append(t.decode("utf-8", errors="ignore")
-                       .replace("\\(", "(").replace("\\)", ")"))
-        for arr in re.findall(rb"\[(.*?)\]\s*TJ", raw, re.S):
-            out.append("".join(
-                s.decode("utf-8", errors="ignore")
-                for s in re.findall(rb"\((?:\\.|[^()\\])*)\)", arr)))
+        if len(raw) > max_stream:
+            raw = raw[:max_stream]
+        # 文本算子：有界扫描括号字符串，不用嵌套量词正则
+        i = 0
+        while i < len(raw) and total < MAX_EXTRACT_CHARS:
+            j = raw.find(b"(", i)
+            if j < 0:
+                break
+            depth, k, buf = 1, j + 1, bytearray()
+            while k < len(raw) and depth and k - j < 65536:
+                c = raw[k]
+                if c == 0x5C and k + 1 < len(raw):  # 反斜杠转义
+                    buf.append(raw[k + 1]); k += 2; continue
+                if c == 0x28:
+                    depth += 1
+                elif c == 0x29:
+                    depth -= 1
+                    if depth == 0:
+                        break
+                buf.append(c); k += 1
+            tail = raw[k + 1:k + 8]
+            if b"Tj" in tail or b"TJ" in tail or b"'" in tail[:2]:
+                text = bytes(buf).decode("utf-8", errors="ignore")
+                if text.strip():
+                    out.append(text); total += len(text)
+            i = max(k + 1, j + 1)
     return "\n".join(out)
 
 
-def _extract_image(path):
-    try:
-        from rapidocr_onnxruntime import RapidOCR
-    except ImportError:
+def _extract_image(path, data_root=None):
+    RapidOCR = _import_rapidocr(data_root)
+    if RapidOCR is None:
         return "", "图片待 OCR：未安装 RapidOCR（能力包库可装），已存档未识别"
     try:
         result, _ = RapidOCR()(str(path))
@@ -902,7 +1006,7 @@ def _cap_extracted(text, note=""):
         f"{note}；{extra}" if note else extra)
 
 
-def extract_text(name, data, stored_path=None):
+def extract_text(name, data, stored_path=None, data_root=None):
     ext = Path(name).suffix.lower()
     if ext in TEXT_EXTS:
         for enc in ("utf-8", "gb18030"):
@@ -921,7 +1025,7 @@ def extract_text(name, data, stored_path=None):
     if ext in IMAGE_EXTS:
         if stored_path is None:
             return "", "图片待 OCR"
-        text, note = _extract_image(stored_path)
+        text, note = _extract_image(stored_path, data_root=data_root)
         return _cap_extracted(text, note)
     raise ValidationError(f"知识库不支持的文件类型「{ext or '无扩展名'}」")
 
@@ -1002,7 +1106,7 @@ def import_bytes(data_root, filename, data, category="未分类", tags="",
                 thumb_name = ""
                 status = "pending_ocr"
             else:
-                text, note = extract_text(name, data, stored_path)
+                text, note = extract_text(name, data, stored_path, data_root=data_root)
                 thumb_name = _make_thumbnail(root, stored_path, sha, ext)
                 status = "indexed" if text.strip() else "no_text"
             doc_id = uuid.uuid4().hex[:16]
@@ -1037,7 +1141,7 @@ def process_pending_ocr(data_root, limit=200):
         rows = conn.execute(
             "SELECT * FROM docs WHERE status='pending_ocr' "
             "ORDER BY created_at LIMIT ?", (limit,)).fetchall()
-        if not ocr_available():
+        if not ocr_available(data_root):
             return {"ok": True, "processed": 0, "pending": len(rows),
                     "message": "图片已入库待 OCR：安装 RapidOCR 后再补识别"}
         done = 0
@@ -1045,7 +1149,7 @@ def process_pending_ocr(data_root, limit=200):
             stored = root / "files" / Path(row["stored_name"]).name
             if not stored.is_file():
                 continue
-            text, note = _extract_image(stored)
+            text, note = _extract_image(stored, data_root=data_root)
             thumb = _make_thumbnail(
                 root, stored, row["sha256"],
                 Path(row["source_name"]).suffix.lower())
@@ -1072,38 +1176,67 @@ def list_docs(data_root, q="", category="", limit=200):
     return _retry_locked(lambda: _list_docs(data_root, q, category, limit))
 
 
+_stats_cache = {"key": None, "at": 0.0, "value": None}
+_stats_cache_lock = threading.Lock()
+STATS_CACHE_SECONDS = 5.0
+
+
+def _kb_stats_cached(conn, data_root):
+    """统计缓存：吸收进行中界面轮询不再每 5 秒全表 COUNT 六次。
+
+    缓存键含库文件 mtime/size，写入后自动失效；最长缓存 5 秒，
+    统计最多滞后 5 秒（界面标注口径不变，资料本身实时）。
+    """
+    db_path = knowledge_dir(data_root) / "knowledge.db"
+    try:
+        st = db_path.stat()
+        key = (str(db_path), st.st_mtime_ns, st.st_size)
+    except OSError:
+        key = (str(db_path), 0, 0)
+    now = time.time()
+    with _stats_cache_lock:
+        if (_stats_cache["key"] == key
+                and now - _stats_cache["at"] < STATS_CACHE_SECONDS
+                and _stats_cache["value"] is not None):
+            return dict(_stats_cache["value"])
+    row = conn.execute(
+        "SELECT COUNT(*),"
+        " COALESCE(SUM(sensitive=1),0),"
+        " COALESCE(SUM(status!='indexed'),0),"
+        " COALESCE(SUM(kind='image'),0),"
+        " COALESCE(SUM(status='pending_ocr'),0) FROM docs").fetchone()
+    stats = {"docs": row[0], "sensitive": row[1], "no_text": row[2],
+             "images": row[3], "pending_ocr": row[4],
+             "chunks": conn.execute(
+                 "SELECT COUNT(*) FROM chunks").fetchone()[0]}
+    with _stats_cache_lock:
+        _stats_cache.update(key=key, at=now, value=dict(stats))
+    return stats
+
+
 def _list_docs(data_root, q="", category="", limit=200):
     conn, _ = _db(data_root)
     try:
-        rows = conn.execute(
-            "SELECT d.*, (SELECT COUNT(*) FROM chunks c WHERE "
-            "c.doc_id=d.id) AS chunk_count FROM docs d "
-            "ORDER BY d.updated_at DESC LIMIT ?", (limit,)).fetchall()
-        docs = [dict(r) for r in rows]
+        # 过滤在 SQL 里做（旧版先 LIMIT 200 再 Python 过滤，分类/搜索
+        # 会漏掉 200 名之后的资料）；chunk_count 走 idx_chunks_doc 索引
+        where, params = [], []
         if category:
-            docs = [d for d in docs if d["category"] == category]
+            where.append("d.category=?"); params.append(category)
         if q:
-            docs = [d for d in docs if q in d["title"]
-                    or q in d["tags"] or q in d["source_name"]]
+            like = "%" + str(q).replace("%", "\\%").replace("_", "\\_") + "%"
+            where.append("(d.title LIKE ? ESCAPE '\\' OR d.tags LIKE ?"
+                         " ESCAPE '\\' OR d.source_name LIKE ? ESCAPE '\\')")
+            params.extend([like, like, like])
+        sql = ("SELECT d.*, (SELECT COUNT(*) FROM chunks c WHERE "
+               "c.doc_id=d.id) AS chunk_count FROM docs d "
+               + ("WHERE " + " AND ".join(where) + " " if where else "")
+               + "ORDER BY d.updated_at DESC LIMIT ?")
+        rows = conn.execute(sql, (*params, int(limit))).fetchall()
+        docs = [dict(r) for r in rows]
         cats = [r[0] for r in conn.execute(
             "SELECT DISTINCT category FROM docs ORDER BY category")]
-        stats = {
-            "docs": conn.execute("SELECT COUNT(*) FROM docs").fetchone()[0],
-            "chunks": conn.execute(
-                "SELECT COUNT(*) FROM chunks").fetchone()[0],
-            "sensitive": conn.execute(
-                "SELECT COUNT(*) FROM docs WHERE sensitive=1").fetchone()[0],
-            "no_text": conn.execute(
-                "SELECT COUNT(*) FROM docs WHERE status!='indexed'"
-            ).fetchone()[0],
-            "images": conn.execute(
-                "SELECT COUNT(*) FROM docs WHERE kind='image'"
-            ).fetchone()[0],
-            "pending_ocr": conn.execute(
-                "SELECT COUNT(*) FROM docs WHERE status='pending_ocr'"
-            ).fetchone()[0],
-        }
-        return {"docs": docs, "categories": cats, "stats": stats,
+        return {"docs": docs, "categories": cats,
+                "stats": _kb_stats_cached(conn, data_root),
                 "dir": str(knowledge_dir(data_root)),
                 "portable": storage_status(data_root)["mode"] == "portable",
                 "portable_root": str(portable_root() or ""),

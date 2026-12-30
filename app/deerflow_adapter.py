@@ -251,6 +251,10 @@ def config_fingerprint(line_id, line_config, api_key, mode, config_text):
         "permissions": (line_config or {}).get("permissions") or {},
         "config_sha256": hashlib.sha256(
             config_text.encode("utf-8")).hexdigest(),
+        "mcp_sha256": hashlib.sha256(json.dumps(
+            (line_config or {}).get("mcp_registrations") or [],
+            ensure_ascii=False, sort_keys=True,
+            default=str).encode("utf-8")).hexdigest(),
     }
     return hashlib.sha256(json.dumps(
         payload, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
@@ -263,6 +267,63 @@ def _instance_file(home):
 def _read_instance_file(home):
     data = security_mod.load_json_file(_instance_file(home), {})
     return data if isinstance(data, dict) else {}
+
+
+def _mcp_slug(server_id: str) -> str:
+    slug = "".join(c if c.isalnum() else "-" for c in str(server_id))
+    return slug.strip("-")[:60] or "mcp"
+
+
+def write_extensions_config(home: Path, line_config: dict) -> dict:
+    """把本线已赋予的 MCP 真注册到 DeerFlow extensions_config.json。
+
+    v1.7.0 前 MCP 只把命令写进提示词，DeerFlow 根本没加载这些
+    工具。现在按官方格式写 mcpServers（stdio/command/args/env），
+    密钥只写 $变量引用、值经进程环境注入；启动时用
+    DEER_FLOW_EXTENSIONS_CONFIG_PATH 指向本线文件（每线独立）。
+    返回 {path, servers, env}，env 供 start_service 注入。
+    """
+    registrations = (line_config or {}).get("mcp_registrations") or []
+    servers, env = {}, {}
+    for reg in registrations:
+        if not isinstance(reg, dict) or not reg.get("command"):
+            continue
+        slug = _mcp_slug(reg.get("id") or reg.get("name") or "mcp")
+        command = [str(x) for x in reg["command"]]
+        env_refs = {}
+        for key, value in (reg.get("env") or {}).items():
+            var = "MLA_MCP_" + "".join(
+                c if c.isalnum() else "_" for c in slug.upper()) \
+                + "_" + "".join(
+                    c if c.isalnum() else "_" for c in str(key).upper())
+            env[var] = str(value)
+            env_refs[str(key)] = "$" + var
+        servers[slug] = {
+            "enabled": True, "type": "stdio",
+            "command": command[0], "args": command[1:],
+            "env": env_refs,
+            "description": str(reg.get("name") or slug)
+                           + ("（已连通测试）" if reg.get("probe_ok")
+                              else "（未连通测试，调用失败如实报错）"),
+            "tool_name_prefix": True,
+            "session_init_timeout": 60, "tool_call_timeout": 120,
+        }
+    payload = {"middlewares": [], "mcpServers": servers}
+    target = Path(home) / "extensions_config.json"
+    if target.is_symlink():
+        raise ValidationError(
+            "extensions_config.json 是符号链接，已拒绝写入")
+    tmp = Path(home) / f".extensions-{os.getpid()}.tmp"
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.write(fd, json.dumps(payload, ensure_ascii=False,
+                                indent=2).encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(str(tmp), str(target))
+    return {"path": str(target), "servers": sorted(servers),
+            "env": env}
 
 
 def prepare_line_home(line_id: str, line_config: dict, data_root: Path) -> Path:
@@ -325,6 +386,7 @@ def prepare_line_home(line_id: str, line_config: dict, data_root: Path) -> Path:
         os.chmod(cfg, 0o600)
     except OSError:
         pass
+    write_extensions_config(home, line_config)
     return home
 
 
@@ -483,11 +545,14 @@ def start_service(line_id: str, line_config: dict, data_root: Path, api_key: str
                 "本软件按当前线配置启动的 DeerFlow 实例，已拒绝把任务"
                 "与 API Key 交给它。请先停止占用该端口的程序后重试")
     _preflight_start(mode)
+    ext = write_extensions_config(home, line_config)
     env = security_mod.minimal_env({
         "DEER_FLOW_HOME": str(home),
         "DEER_FLOW_CONFIG_PATH": str(home / "config.yaml"),
+        "DEER_FLOW_EXTENSIONS_CONFIG_PATH": ext["path"],
         "MLA_MODEL_API_KEY": api_key,
         "DEER_FLOW_AUTH_DISABLED": "1",  # 仅本机单用户；服务只绑定本机
+        **ext["env"],
     }, include_proxy=True)
     log_path = home / "deerflow.log"
     log_file = open(log_path, "ab")  # noqa: SIM115 - 进程生命周期内保持
@@ -754,11 +819,44 @@ def _build_prompt(line_config: dict, task: dict) -> str:
 
 
 def _extract_result(result) -> tuple[str, dict | None]:
+    """回收摘要与用量。DeerFlow/LangChain 的用量在每条 AI 消息的
+    usage_metadata（input_tokens/output_tokens/total_tokens），旧版
+    只看顶层 usage，真实执行用量恒为 None、成本恒 unknown。
+    这里汇总所有消息的 usage_metadata，并兼容顶层 usage 形态。"""
     usage = None
     summary = ""
     if isinstance(result, dict):
-        usage = result.get("usage") or (result.get("metadata") or {}).get("usage")
+        raw_usage = result.get("usage") or (
+            result.get("metadata") or {}).get("usage")
         messages = result.get("messages") or []
+        in_tok = out_tok = total_tok = 0
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            um = msg.get("usage_metadata") or (
+                msg.get("response_metadata") or {}).get("usage") or {}
+            if isinstance(um, dict) and um:
+                in_tok += int(um.get("input_tokens")
+                              or um.get("prompt_tokens") or 0)
+                out_tok += int(um.get("output_tokens")
+                               or um.get("completion_tokens") or 0)
+                total_tok += int(um.get("total_tokens") or 0)
+        if in_tok or out_tok or total_tok:
+            usage = {"input_tokens": in_tok, "output_tokens": out_tok,
+                     "prompt_tokens": in_tok,
+                     "completion_tokens": out_tok,
+                     "total_tokens": max(total_tok, in_tok + out_tok),
+                     "source": "usage_metadata"}
+        elif isinstance(raw_usage, dict) and raw_usage:
+            usage = dict(raw_usage)
+            usage.setdefault("input_tokens", int(
+                usage.get("prompt_tokens") or 0))
+            usage.setdefault("output_tokens", int(
+                usage.get("completion_tokens") or 0))
+            if not usage.get("total_tokens"):
+                usage["total_tokens"] = int(
+                    usage.get("input_tokens") or 0) + int(
+                    usage.get("output_tokens") or 0)
         for msg in reversed(messages):
             if isinstance(msg, dict) and msg.get("type") in ("ai", "assistant"):
                 content = msg.get("content", "")

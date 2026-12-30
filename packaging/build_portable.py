@@ -69,6 +69,27 @@ UV_VERSION = "0.14.0"
 UV_WHEEL_SHA256 = ("bf2aa77b0798ddc74520593c4a89f37deca603761eec08a792587"
                    "a934f42ecb3")
 GOVERSIONINFO_VERSION = "v1.7.0"
+# v1.7.0 随包内置纯 Python 轮子（官方 PyPI 固定版本+SHA256 核实）：
+# pypdf（BSD-3-Clause）PDF 文本提取不再靠脆弱正则兜底；
+# openpyxl+et_xmlfile（MIT）发票台账 XLSX 真产出。
+# python-pptx 依赖 lxml/Pillow 二进制轮子体积大，走能力包隔离安装。
+BUNDLED_WHEELS = (
+    ("pypdf-7.4.2-py3-none-any.whl",
+     "https://files.pythonhosted.org/packages/22/9e/"
+     "d1dfa9f3fe72390050fff365c34137aab93f9d46771046fdd33ba0281ada/"
+     "pypdf-7.4.2-py3-none-any.whl",
+     "50c057d2928b337757944aff50d9da4f72666381f9f94f3684f490f1380bd3f7"),
+    ("openpyxl-3.1.5-py2.py3-none-any.whl",
+     "https://files.pythonhosted.org/packages/c0/da/"
+     "977ded879c29cbd04de313843e76868e6e13408a94ed6b987245dc7c8506/"
+     "openpyxl-3.1.5-py2.py3-none-any.whl",
+     "5282c12b107bffeef825f4617dc029afaf41d0ea60823bbb665ef3079dc79de2"),
+    ("et_xmlfile-2.0.0-py3-none-any.whl",
+     "https://files.pythonhosted.org/packages/c1/8b/"
+     "5fe2cc11fee489817272089c4203e679c63b570a5aaeb18d852ae3cbba6a/"
+     "et_xmlfile-2.0.0-py3-none-any.whl",
+     "7a91720bc756843502c3b7504c77b8fe44217c85c537d85037f0f536151b2caa"),
+)
 CACHE_DIR = Path(os.environ.get(
     "MLA_RUNTIME_CACHE",
     str(Path.home() / "workspace" / ".scratch" / "runtime-cache")))
@@ -290,15 +311,35 @@ def stage_runtime(internal: Path):
             raise SystemExit(f"runtime 组装缺失 {name}，打包中止")
     with zipfile.ZipFile(runtime / PIP_WHEEL_FILE) as z:
         assert "pip/__main__.py" in z.namelist(), "pip wheel 结构异常"
+    # 随包内置轮子解压到 Lib/site-packages（_pth 已含该路径）
+    site_packages = runtime / "Lib" / "site-packages"
+    site_packages.mkdir(parents=True, exist_ok=True)
+    for filename, url, sha in BUNDLED_WHEELS:
+        wheel = fetch_pinned(url, filename, sha)
+        with zipfile.ZipFile(wheel) as z:
+            bad = [n for n in z.namelist()
+                   if n.startswith("/") or ".." in Path(n).parts]
+            if bad:
+                raise SystemExit(f"{filename} 含异常路径：{bad}")
+            z.extractall(site_packages)
+    for pkg in ("pypdf", "openpyxl", "et_xmlfile"):
+        if not (site_packages / pkg / "__init__.py").is_file():
+            raise SystemExit(f"随包内置 {pkg} 组装缺失，打包中止")
     print(f"runtime 组装完成：Python {PYTHON_VERSION} embeddable + "
-          f"pip {PIP_VERSION} wheel（_pth 已注入）")
+          f"pip {PIP_VERSION} wheel + 内置 pypdf/openpyxl"
+          "（_pth 已注入）")
 
 
 def usage_text():
     return f"""{APP_NAME} {VERSION_LABEL} — Windows 便携版使用说明
 ========================================
 
-【升级必读：先关软件，再覆盖；知识库不用重新吸收】
+【升级：小更新不关窗口热升级；知识库不用重新吸收】
+软件会自动检查并下载新版，顶部横幅说明更新方式：只改代码/界面
+的小更新点「不关窗口热升级」即可（界面自动刷新，失败自动回滚）；
+含桌面程序变更的大更新需重开一次，点「立即重启更新」自动完成。
+注意：从 v1.6.7 升到 v1.7.0 含桌面程序变更，需重启一次，
+之后的小更新可热升级。手动覆盖时按下面顺序，知识库不用重吸收。
 程序与数据分离：升级包只含程序，不含你的 data/knowledge 数据库，
 覆盖程序不会覆盖已吸收资料。按顺序操作：
 1. 先关闭正在运行的软件窗口（或运行 {EXE_NAME} --stop），
@@ -346,7 +387,8 @@ def usage_text():
   「我已阅读并理解上述风险，确认使用本地沙箱」，点「保存沙箱模式」。
   （本地沙箱无需安装 Docker。）
 第 2 步 填写模型 API Key：在「模型配置」区选服务商预设
-  （如 DeepSeek），填 API Key 和模型名，点「检测并保存到线」。
+  （默认 AMD Radeon Cloud，已有账号填 rc- Key 即可；也可换
+  DeepSeek 等），填 API Key 和模型名，点「检测并保存到线」。
   Key 只填在软件里，不要发到聊天或别处；检测通过才保存。
 两步完成后检测表全部变绿，即可建业务线、自动生成岗位、派任务。
 
@@ -399,11 +441,11 @@ knowledge/，旧本机数据首次启动自动复制进来（原数据保留）�
 不用二次重新吸收。不想随软件走，在知识库页关掉
 「数据随软件走（移动硬盘）」开关即可。移动硬盘建议加密。
 
-【软件更新（GitHub）】右上角「检查更新」：更新仓库已默认设为
-ckck321/smart-office-agent。私有仓库第一次填只读 Token 保存，
-以后直接点检查更新；有新版点「下载并准备更新」，下载校验通过
-后关闭重开自动完成，data/knowledge 保留。仓库推送与发版见
-_internal/docs/GITHUB更新说明.md。
+【软件更新（GitHub）】全自动：启动与每 6 小时后台检查
+ckck321/smart-office-agent，有新版自动下载校验，顶部横幅提示。
+小更新点「不关窗口热升级」界面自动刷新；含桌面程序变更的点
+「立即重启更新」重开一次完成。data/knowledge 保留、不用重吸收。
+设置页「关于」可看历史更新成功率。
 
 【快捷键】Ctrl/Cmd+K 全局搜索、D 派活、N 新建线、1/2/3/4 切视图；
 顶栏有搜索与通知中心（待审批/打回/超预算汇总）。
@@ -474,6 +516,8 @@ pip {PIP_VERSION} 官方 wheel 随包内置（_internal/runtime/{PIP_WHEEL_FILE}
 SHA256 {PIP_WHEEL_SHA256}），使包内 python -m pip 可用。
 Python 许可证见 _internal/runtime/Python-LICENSE.txt；
 pip 为 MIT，许可证在 wheel 内，声明见 THIRD_PARTY_NOTICES.md 第 11 节；
+pypdf 7.4.2（BSD-3-Clause）与 openpyxl 3.1.5/et_xmlfile 2.0.0（MIT）
+随包内置于 runtime/Lib/site-packages，声明见 THIRD_PARTY_NOTICES.md 第 12 节；
 DeerFlow 为 MIT，见 _internal/vendor/deer-flow/LICENSE；
 桌面壳 go-webview2 为 MIT，见 _internal/THIRD_PARTY_NOTICES.md。
 """
@@ -585,20 +629,25 @@ def stage_portable(stage: Path):
         shutil.copy2(ROOT / name, internal / name)
     for name in ("app.ico", "icon-256.png"):
         shutil.copy2(LAUNCHER / name, internal / name)
-    (internal / "停止软件.vbs").write_text(
-        'Set sh = CreateObject("WScript.Shell")\n'
-        'Set fso = CreateObject("Scripting.FileSystemObject")\n'
-        'root = fso.GetParentFolderName('
-        'fso.GetParentFolderName(WScript.ScriptFullName))\n'
-        f'sh.Run """" & root & "\\{EXE_NAME}"" --stop", 0, False\n',
-        encoding="utf-8")
-    (internal / "一键修复.vbs").write_text(
-        'Set sh = CreateObject("WScript.Shell")\n'
-        'Set fso = CreateObject("Scripting.FileSystemObject")\n'
-        'root = fso.GetParentFolderName('
-        'fso.GetParentFolderName(WScript.ScriptFullName))\n'
-        f'sh.Run """" & root & "\\{EXE_NAME}"" --repair", 0, False\n',
-        encoding="utf-8")
+    # VBS 编码修复（v1.7.0）：旧版 UTF-8 无 BOM 且含中文 exe 名
+    # 字面量，WScript 按系统 ANSI(GBK) 解码必然乱码找不到 exe。
+    # 改纯 ASCII 脚本（枚举父目录 .exe，不写中文名）+ UTF-16LE BOM。
+    def _vbs_bytes(arg):
+        script = (
+            'Set sh = CreateObject("WScript.Shell")\r\n'
+            'Set fso = CreateObject("Scripting.FileSystemObject")\r\n'
+            'root = fso.GetParentFolderName('
+            'fso.GetParentFolderName(WScript.ScriptFullName))\r\n'
+            'exe = ""\r\n'
+            'For Each f In fso.GetFolder(root).Files\r\n'
+            '  If LCase(fso.GetExtensionName(f.Name)) = "exe" Then '
+            'exe = f.Path\r\n'
+            'Next\r\n'
+            'If exe <> "" Then sh.Run Chr(34) & exe & Chr(34) & '
+            f'" {arg}", 0, False\r\n')
+        return b"\xff\xfe" + script.encode("utf-16-le")
+    (internal / "停止软件.vbs").write_bytes(_vbs_bytes("--stop"))
+    (internal / "一键修复.vbs").write_bytes(_vbs_bytes("--repair"))
     (internal / "故障排查-显示日志.bat").write_bytes((
         "@echo off\r\nchcp 65001 >nul\r\n"
         f"title {APP_NAME} {VERSION_LABEL} 故障排查（显示日志）\r\n"
@@ -726,7 +775,10 @@ def verify_portable():
             f"根目录不干净：{listing}"
         usage = (root / "使用说明.txt").read_text(encoding="utf-8")
         assert VERSION_LABEL in usage and "右上角" in usage
-        assert "先关软件，再覆盖" in usage, "使用说明缺升级硬步骤"
+        assert "不关窗口热升级" in usage and "需重启一次" in usage, \
+            "使用说明缺热升级/重启一次如实文案"
+        assert "先关闭正在运行的软件窗口" in usage, \
+            "使用说明缺手动覆盖硬步骤"
         assert "准备DeerFlow执行环境.bat" in usage
         internal = root / "_internal"
         # 瘦身断言：vendor 仅后端、docs 无截图、许可证保留

@@ -8,11 +8,11 @@ from app import autoinstall, capabilities as cap, integrations as integ
 
 class CatalogExpansionTest(unittest.TestCase):
     def test_pack_counts_and_categories(self):
-        self.assertEqual(len(cap.CATALOG), 118)
+        self.assertEqual(len(cap.CATALOG), 120)
         counts = Counter(p["category"] for p in cap.CATALOG)
         self.assertEqual(counts["office"], 8)
         self.assertEqual(counts["video"], 14)
-        self.assertEqual(counts["docs"], 13)
+        self.assertEqual(counts["docs"], 15)
         cat_ids = {c for c, _ in cap.CATEGORIES}
         self.assertTrue(set(counts) <= cat_ids)
 
@@ -58,11 +58,11 @@ class CatalogExpansionTest(unittest.TestCase):
                            "builtin", "ready"), pid)
 
     def test_mcp_counts_and_categories(self):
-        self.assertEqual(len(integ.MCP_CURATED), 38)
+        self.assertEqual(len(integ.MCP_CURATED), 40)
         counts = Counter(s["category"] for s in integ.MCP_CURATED)
         self.assertEqual(counts["通用办公"], 12)
         self.assertEqual(counts["搜索研究"], 7)
-        self.assertEqual(counts["数据库"], 5)
+        self.assertEqual(counts["数据库"], 6)
         self.assertEqual(len(integ.MCP_CATEGORIES), 8)
 
     def test_mcp_integrity(self):

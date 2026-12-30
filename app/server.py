@@ -353,6 +353,8 @@ class App:
         self._bootstrap_expires = time.time() + 600
         self._session_lock = threading.Lock()
         self._background_started = False
+        self._background_lock = threading.Lock()
+        self._store_init_started = False
         self._verification_tokens = {}
         self._token_lock = threading.Lock()
         self._sample_state = {"running": False, "line_id": None, "started_at": None}
@@ -375,6 +377,11 @@ class App:
         return out
 
     def begin_store_init(self, data_dir=None):
+        # 单飞门闩：重复调用（热升级/重试）绝不并发建两个 Store
+        with self._background_lock:
+            if self._store_init_started or self.store is not None:
+                return False
+            self._store_init_started = True
         def run():
             try:
                 store = Store(data_dir, progress=self._set_startup) if data_dir else Store(progress=self._set_startup)
@@ -387,17 +394,30 @@ class App:
                 self._set_startup("ready", "后端已就绪")
             except Exception as e:  # noqa: BLE001 健康探针如实报告
                 import traceback; traceback.print_exc()
+                with self._background_lock:
+                    self._store_init_started = False  # 允许一键修复后重试
                 with self._startup_lock:
                     self._startup.update(ready=False, stage="error",
                                          error=f"{type(e).__name__}: {e}",
                                          detail="数据初始化失败，请点一键修复",
                                          updated_at=time.time())
         threading.Thread(target=run, daemon=True, name="store-init").start()
+        return True
 
     def _start_background_jobs(self):
-        if self._background_started or self.store is None:
-            return
-        self._background_started = True
+        """后台任务门闩：迁移未完成（deferred）前不启动吸收/自动
+        安装恢复/定时调度，避免后台写库与迁移抢锁；迁移完成后
+        自动补启动。只启动一次（锁内判定）。"""
+        with self._background_lock:
+            if self._background_started or self.store is None:
+                return False
+            upgrade = getattr(self.store, "upgrade_status", {}) or {}
+            if upgrade.get("deferred"):
+                threading.Thread(target=self._background_gate_wait,
+                                 daemon=True,
+                                 name="background-gate").start()
+                return False
+            self._background_started = True
         try:
             resumed = knowledge_mod.resume_incomplete_scan(self.store.root)
             if not resumed.get("started"):
@@ -414,12 +434,17 @@ class App:
                 ops_mod.start_scheduler(self.store)
         except Exception:  # noqa: BLE001 调度启动失败不阻断
             pass
-        self._verification_tokens = {}
-        self._token_lock = threading.Lock()
-        # 样品台账真实运行标记（办公室场景据此显示忙碌，跑完即清除）
-        self._sample_state = {"running": False, "line_id": None,
-                              "started_at": None}
-        self._sample_lock = threading.Lock()
+        return True
+
+    def _background_gate_wait(self):
+        for _ in range(240):  # 最多等 20 分钟迁移完成
+            time.sleep(5)
+            if self.store is None:
+                return
+            upgrade = getattr(self.store, "upgrade_status", {}) or {}
+            if not upgrade.get("deferred"):
+                self._start_background_jobs()
+                return
 
     # ----- 本地认证（启动器秘密 / 会话 / 令牌） -----
     @property
@@ -684,6 +709,8 @@ class App:
         if cost is None and usage:
             pricing = line["model"].get("pricing") or {}
             cost = guardrails.compute_cost_from_usage(usage, pricing)
+        if cost is None and result.get("pool_kind") == "free":
+            cost = 0.0  # 免费层真实成本 0，不记 unknown
         description = f"任务执行：{task['title']}"
         if cost is not None:
             resolved = guardrails.resolve_unknown_cost(
@@ -817,11 +844,28 @@ class App:
         m = internal["model"]
         pool_settings = model_pool_mod.public_pool(
             store.root)["settings"]
-        pool_sensitive = not pool_settings.get("allow_free_tasks")
-        # v1.5.7 自动调配：按任务标题/目标/交付物分类选模型
+        # v1.7.0 敏感按任务判定：任务显式标记优先，其次关键词保守
+        # 判定；全局 allow_free_tasks 只作为「未标记任务默认可走
+        # 免费」的总开关——关时未标记任务仍按敏感处理（旧行为），
+        # 开时按任务逐个判定，敏感任务永远只走主力。
         pool_task_text = " ".join(str(task.get(k) or "") for k in
                                   ("title", "goal", "deliverable",
                                    "acceptance"))
+        explicit_sensitive = inp.get("sensitive") if isinstance(
+            inp, dict) else None
+        if explicit_sensitive not in (True, False):
+            explicit_sensitive = None
+        sens = model_pool_mod.task_sensitive(pool_task_text,
+                                             explicit_sensitive)
+        if explicit_sensitive is None and not pool_settings.get(
+                "allow_free_tasks"):
+            pool_sensitive = True
+            sens_reason = ("免费任务总开关未打开，未标记任务按敏感"
+                           "处理只走主力（可在模型池打开，或派活时"
+                           "标记非敏感）")
+        else:
+            pool_sensitive = sens["sensitive"]
+            sens_reason = sens["reason"]
         pool_candidates = model_pool_mod.candidates(
             store.root, sensitive=pool_sensitive,
             task_text=pool_task_text)
@@ -901,6 +945,11 @@ class App:
         line_config = dict(internal)
         line_config["sandbox"] = store.get_sandbox_settings()
         line_config["roles"] = tasks_mod.list_roles(store, line_id)
+        try:
+            line_config["mcp_registrations"] = \
+                integrations_mod.mcp_registrations_for_line(store, line_id)
+        except Exception:  # noqa: BLE001 MCP 注册失败不阻断任务，提示词仍有边界
+            line_config["mcp_registrations"] = []
         role = tasks_mod.find_role(store, line_id, task.get("assignee_role", ""))
         task_for_adapter = dict(tasks_mod.get_task(store, line_id, task_id))
         task_for_adapter["execution_context"] = {
@@ -967,7 +1016,8 @@ class App:
                     "reason": first["reason"],
                     "locked": first["locked"],
                     "auto_dispatch": first["auto_dispatch"],
-                    "sensitive": pool_sensitive, "switches": []})
+                    "sensitive": pool_sensitive,
+                    "sensitive_reason": sens_reason, "switches": []})
             for idx, entry in enumerate(attempts):
                 cfg = dict(line_config)
                 kwargs = {}
@@ -992,6 +1042,12 @@ class App:
                             store.root, entry["id"], "used",
                             f"任务执行成功（{task['title'][:40]}）",
                             tokens=int(usage.get("total_tokens") or 0),
+                            input_tokens=int(
+                                usage.get("input_tokens")
+                                or usage.get("prompt_tokens") or 0),
+                            output_tokens=int(
+                                usage.get("output_tokens")
+                                or usage.get("completion_tokens") or 0),
                             model=entry["model"], reason=entry["reason"],
                             category=entry["category"],
                             category_label=entry["category_label"],
@@ -1009,11 +1065,13 @@ class App:
                             "locked": entry["locked"],
                             "auto_dispatch": entry["auto_dispatch"],
                             "sensitive": pool_sensitive,
+                            "sensitive_reason": sens_reason,
                             "switches": dispatch_switches}
                         tasks_mod.record_model_dispatch(
                             store, line_id, task_id, dispatch_info)
                         if isinstance(result, dict):
                             result["pool_entry"] = entry["name"]
+                            result["pool_kind"] = entry.get("kind", "")
                             result["model_dispatch"] = dispatch_info
                     last_exc = None
                     break
@@ -2298,6 +2356,8 @@ def make_handler(app):
                     app.store.root, confirm=(body or {}).get("confirm") is True)
             if seg == ["api", "update", "restart"] and method == "POST":
                 return 200, updater_mod.request_restart(app.store.root)
+            if seg == ["api", "update", "hot-apply"] and method == "POST":
+                return 200, updater_mod.request_hot_upgrade(app.store.root)
             if seg == ["api", "model-pool"] and method == "GET":
                 return 200, model_pool_mod.public_pool(app.store.root)
             if seg == ["api", "model-pool", "entries"] and method == "POST":

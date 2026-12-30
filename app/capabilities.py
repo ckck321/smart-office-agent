@@ -63,11 +63,21 @@ CATALOG = [
     "复杂版式需模板先行调好","方案 文档 word 报告 合同 编写 生成",
     ["模板占位符填充","标题/表格样式统一"],["docx 方案/报告"],["目录页码","图表编号","页眉页脚"],
     pip=["python-docx==1.1.2","docxtpl==0.18.0"],import_name="docx"),
- _p("pdf-toolkit","PDF 处理（PyMuPDF）","docs","tool","PDF 拆分合并、提取文字表格、加水印、转图片",
-    ["制作","研究"],"https://github.com/pymupdf/PyMuPDF","AGPL-3.0（商用分发需注意，或购商业许可）",
-    "pip 安装 PyMuPDF","约 20MB","AGPL 传染性：对外分发产品需评估","pdf 拆分 合并 提取 标书文件",
+ _p("pdf-toolkit","PDF 处理（pypdf，随包内置）","docs","tool","PDF 文本提取、拆分合并、页码引用；随软件内置不用装",
+    ["制作","研究"],"https://github.com/py-pdf/pypdf","BSD-3-Clause（随包内置，许可证见 THIRD_PARTY_NOTICES）",
+    "随包内置 pypdf 7.4.2","约 0.4MB","扫描件无文本层需 OCR；加密 PDF 需密码","pdf 拆分 合并 提取 标书文件 pypdf",
     ["提取文本与页码引用","批量拆分合并"],["处理后 PDF"],["页数核对","文字可检索"],
-    pip=["PyMuPDF==1.24.14"],import_name="fitz"),
+    pip=["pypdf==7.4.2"],import_name="pypdf"),
+ _p("pptx-toolkit","PPT 生成（python-pptx）","docs","tool","生成可编辑 .pptx：方案汇报、产品介绍、投标述标",
+    ["制作"],"https://github.com/scanny/python-pptx","MIT（依赖 lxml BSD、Pillow HPND，隔离安装）",
+    "pip 安装 python-pptx","约 15MB（含依赖）","复杂动画不支持；字体溢出需检查","ppt 汇报 述标 方案演示 幻灯片 pptx",
+    ["母版版式统一","图表与表格原生可编辑"],[".pptx 汇报文件"],["溢出检查","页码目录"],
+    pip=["python-pptx==1.0.2"],import_name="pptx"),
+ _p("xlsx-toolkit","Excel 台账（openpyxl，随包内置）","docs","tool","读写 .xlsx 台账/报表，异常标黄；随软件内置不用装",
+    ["制作","审查"],"https://foss.heptapod.net/openpyxl/openpyxl","MIT（随包内置 openpyxl 3.1.5，许可证见 THIRD_PARTY_NOTICES）",
+    "随包内置 openpyxl","约 0.3MB","公式只写不算值，打开后由 Excel 计算","excel 台账 表格 报表 xlsx openpyxl",
+    ["中文表头与汇总","异常行标黄"],[".xlsx 台账"],["金额勾稽","表头口径"],
+    pip=["openpyxl==3.1.5"],import_name="openpyxl"),
  _p("rapidocr","本地 OCR（RapidOCR）","docs","tool","扫描件/图片票据本地识别，不上传",
     ["研究","制作"],"https://github.com/RapidAI/RapidOCR","Apache-2.0","pip 安装 rapidocr-onnxruntime","约 60MB",
     "手写体识别率低需人工复核","ocr 扫描 识别 票据 图片文字",
@@ -683,8 +693,12 @@ def install_pack(root, pack_id, confirm=False):
         s = security_mod.run_command(
             [sys.executable, "-c", code], timeout=60,
             env=security_mod.minimal_env({"PYTHONNOUSERSITE": "1"}))
-        sample = "样品测试 import 成功" if s.returncode == 0 else \
-            f"样品测试 import 失败：{(s.stderr or '')[-300:]}"
+        if s.returncode != 0:
+            # 装上了但 import 不了不算成功，不标记已安装
+            return {"ok": False, "status": "failed",
+                    "message": "安装后样品测试 import 失败，未标记"
+                               f"已安装：{(s.stderr or '')[-300:]}"}
+        sample = "样品测试 import 成功"
     state = _load(root)
     state["installed"][pack["id"]] = {"sample": sample}
     _save(root, state)

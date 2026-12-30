@@ -16,7 +16,7 @@
     <div class="brand">
       <div class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5 21 8.2l-9 4.7-9-4.7z"/><path d="m3.6 12.4 8.4 4.4 8.4-4.4"/><path d="m3.6 16.4 8.4 4.4 8.4-4.4"/></svg></div>
       <div class="brand-text">
-        <div class="brand-title">智能办公室 Agent <span class="version-chip" data-app-version>v1.6.7</span></div>
+        <div class="brand-title">智能办公室 Agent <span class="version-chip" data-app-version>v1.7.0</span></div>
         <div class="brand-sub">派活 · 岗位 · 知识库 · 运营</div>
       </div>
     </div>
@@ -41,7 +41,7 @@
       <button class="nav-item" data-view="sample" title="样品自检"><svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3.5h8.5L19 8v12.5H6z"/><path d="M14.5 3.5V8H19M9.2 12.2h5.6M9.2 15.8h5.6"/></svg><span class="nav-label">样品自检</span></button>
     </nav>
     <div class="sidebar-foot">
-      <p class="app-version-line">智能办公室 Agent <span data-app-version>v1.6.7</span></p>
+      <p class="app-version-line">智能办公室 Agent <span data-app-version>v1.7.0</span></p>
       <p>多条线独立运营、默认隔离；跨线开关打开即授权。</p>
       <p class="muted-light">服务仅监听本机 127.0.0.1。模型 Key 只保存在本机配置中，界面不回显明文。</p>
       <button id="btn-refresh-all" class="btn btn-ghost-light btn-block">刷新全部状态</button>
@@ -215,6 +215,7 @@
           <form id="form-check-model">
             <label>服务商预设
               <select id="model-preset">
+                <option value="amd" selected>AMD Radeon Cloud（已有账号填 Key 即用）</option>
                 <option value="custom">自定义（OpenAI 兼容接口）</option>
                 <option value="deepseek">DeepSeek</option>
                 <option value="doubao">豆包（火山方舟）</option>
@@ -325,6 +326,8 @@
             <label>优先级（数字越小越先用）<input name="priority" type="number" value="50" min="1" max="999"></label>
             <label>每日请求上限（0=不设，本地记账估算）<input name="daily_request_cap" type="number" value="0" min="0"></label>
             <label>每日用量上限（Token，0=不设）<input name="daily_token_cap" type="number" value="0" min="0"></label>
+            <label>输入单价（元/百万 token，免费层填 0；填了成本才算得准）<input name="price_input_cny_per_m" type="number" value="0" min="0" step="0.01"></label>
+            <label>输出单价（元/百万 token）<input name="price_output_cny_per_m" type="number" value="0" min="0" step="0.01"></label>
           </details>
           <label class="switch-row"><span>允许跑敏感任务（硬规则：只有主力可以，免费/备用勾了也无效）</span>
             <input type="checkbox" name="allow_sensitive"></label>
@@ -342,7 +345,7 @@
         <div id="pool-test-result" aria-live="polite"></div>
         <label class="switch-row"><span>允许免费层处理业务描述（白话优化/岗位生成；关闭时这些只走主力。开启有数据风险：免费层可能记录内容）</span>
           <input type="checkbox" id="pool-allow-free-business"></label>
-        <label class="switch-row"><span>允许免费层跑任务执行（关闭时任务只走主力；开启后任务免费优先、耗尽自动切换。任务含客户资料时不要开）</span>
+        <label class="switch-row"><span>允许免费层跑任务执行（开启后按任务判定敏感：含客户/合同/财务等自动只走主力，其余免费优先；关闭时未标记任务一律只走主力）</span>
           <input type="checkbox" id="pool-allow-free-tasks"></label>
         <h3>用量与切换日志</h3>
         <div id="model-pool-events"><p class="empty">暂无记录</p></div>
@@ -350,12 +353,13 @@
 
       <details class="card fold-card" id="about-settings" open>
         <summary><h2>关于</h2><span class="fold-hint">展开 / 收起</span></summary>
-        <p><strong>智能办公室 Agent</strong> <span class="version-chip" data-app-version>v1.6.7</span></p>
+        <p><strong>智能办公室 Agent</strong> <span class="version-chip" data-app-version>v1.7.0</span></p>
         <p class="muted">多条业务线独立运营的智能体工作台：填内容自动生成岗位、3D 办公室看真实状态、开关式示例线与跨线交互、派活支持语音与上传资料。界面主题在页面右上角「主题」处切换，也可在上方主题卡里选，两处同步。</p>
         <p class="muted">数据目录：<span class="mono" id="about-data-dir">读取中…</span></p>
         <div id="update-center">
           <h3>软件更新（GitHub）</h3>
-          <p class="muted small-note"><strong>全自动更新：</strong>不用手动。软件启动和每 6 小时后台自动检查 ckck321/smart-office-agent，有新版自动下载校验好，顶部提示你一键重启；不重启也没关系，下次打开自动完成。数据与知识库原样保留。</p>
+          <p class="muted small-note"><strong>全自动更新：</strong>不用手动。软件启动和每 6 小时后台自动检查，有新版自动下载校验好。小更新（只改代码/界面）可<strong>不关窗口热升级</strong>，界面自动刷新；含桌面程序变更的大更新需重开一次，横幅会如实说明。数据与知识库原样保留。</p>
+          <p class="muted small-note" id="update-stats-line">更新记录读取中…</p>
           <label class="switch-row"><span>自动检查并下载更新（默认开；关掉后只在点「检查更新」时查）</span>
             <input type="checkbox" id="update-auto" checked></label>
           <div class="token-guide" id="update-token-guide">
@@ -503,6 +507,7 @@
                 <h3>模型配置 <span id="line-model-verified"></span></h3>
                 <label>服务商预设
                   <select id="line-model-preset">
+                    <option value="amd">AMD Radeon Cloud</option>
                     <option value="custom">自定义（OpenAI 兼容接口）</option>
                     <option value="deepseek">DeepSeek</option>
                     <option value="doubao">豆包（火山方舟）</option>

@@ -19,7 +19,7 @@
 ## 设置向导门禁（无降级模式）
 
 - GET /api/version → `{name, version, version_label, data_dir}`
-  （版本单一来源 `app/version.py`，当前 v1.6.7；界面侧栏底部、
+  （版本单一来源 `app/version.py`，当前 v1.7.0；界面侧栏底部、
   设置页「关于」与窗口标题均以此显示）。
 - GET /api/setup/status → `{ready, data_dir, version, app:{name, version,
   version_label, data_dir}, sandbox, theme, upgrade, checks: [{id, name, ok, detail, fix}]}`
@@ -379,3 +379,16 @@
   只访问 GitHub 域名，无 SHA256 拒绝安装。
 - POST /api/update/restart → 写重启请求，桌面启动器关窗重启
   并自动应用已暂存新版。
+
+
+## v1.7.0 新增/变更
+- POST /api/update/hot-apply：TierA 热升级请求（窗口不关，启动器
+  停后端换 Python/static/docs 后重启后端并刷新界面；失败回滚）。
+  TierB 返回拒绝并指引重启更新。GET /api/update/status 新增
+  `stats`（attempts/successes/failures/hot_successes/
+  success_rate_label）与 pending 的 `tier/changed_count`。
+- 模型池条目新增 `price_input_cny_per_m/price_output_cny_per_m`；
+  available_models 每项带 `chat_capable`（非对话模型不参与调配）；
+  usage_today 带 `cost_cny/cost_unknown_requests`。任务 input 可带
+  `sensitive:true` 强制只走主力；未标记时按内容关键词判定，
+  dispatch_info 带 `sensitive_reason`。

@@ -236,6 +236,23 @@ def _safe_int(value, default):
         raise ValidationError("优先级/额度上限必须是数字") from None
 
 
+def _safe_price(value, fallback=0):
+    """单价（元/百万 token）：有限非负；未填沿用旧值，免费层记 0。"""
+    if value is None or value == "":
+        try:
+            return max(0.0, float(fallback or 0))
+        except (TypeError, ValueError):
+            return 0.0
+    try:
+        price = float(value)
+    except (TypeError, ValueError):
+        raise ValidationError("模型单价必须是数字（元/百万 token）") from None
+    import math
+    if not math.isfinite(price) or price < 0 or price > 100000:
+        raise ValidationError("模型单价必须是 0 到 100000 之间的有限数字")
+    return price
+
+
 def _mask(key: str) -> str:
     key = str(key or "")
     return (key[:3] + "…" + key[-2:]) if len(key) > 6 else ("已填" if key else "")
@@ -281,9 +298,14 @@ def public_pool(data_root) -> dict:
             "locked_model": e.get("locked_model", "") or "",
             "available_models": [
                 {"id": m.get("id", ""),
-                 "owned_by": m.get("owned_by", "")}
+                 "owned_by": m.get("owned_by", ""),
+                 "chat_capable": _chat_capable(m.get("id", ""))}
                 for m in ((e.get("models_cache") or {}).get("models")
                           or []) if isinstance(m, dict) and m.get("id")],
+            "price_input_cny_per_m": float(
+                e.get("price_input_cny_per_m") or 0),
+            "price_output_cny_per_m": float(
+                e.get("price_output_cny_per_m") or 0),
             "models_count": len(
                 (e.get("models_cache") or {}).get("models") or []),
             "models_fetched_at": (e.get("models_cache") or {}).get(
@@ -372,6 +394,12 @@ def save_entry(data_root, body: dict) -> dict:
             "allow_sensitive": kind == "main",
             "daily_request_cap": max(0, _safe_int(body.get("daily_request_cap"), 0)),
             "daily_token_cap": max(0, _safe_int(body.get("daily_token_cap"), 0)),
+            "price_input_cny_per_m": _safe_price(
+                body.get("price_input_cny_per_m"),
+                existing.get("price_input_cny_per_m")),
+            "price_output_cny_per_m": _safe_price(
+                body.get("price_output_cny_per_m"),
+                existing.get("price_output_cny_per_m")),
         })
         if "locked_model" in body:
             locked = body.get("locked_model")
@@ -450,9 +478,51 @@ _SIMPLE_KEYWORDS = ("翻译", "摘要", "分类", "润色", "改写", "提取", 
                     "简单", "快速", "一句话", "连通性测试", "整理名单",
                     "就绪")
 # 非对话模型（嵌入/语音/图像等）不参与聊天调配，但仍在列表里展示
-_NON_CHAT_MARKERS = ("embedding", "embed", "rerank", "whisper", "tts",
-                     "dall-e", "stable-diffusion", "flux", "moderation",
-                     "text-to-image", "image-gen", "sora", "veo")
+# 非对话模型标记：文档解析/语音/图像/视频/音乐/嵌入/重排等专用模型
+# 绝不能被当聊天模型调配（AMD Token Factory 等目录里 MinerU、
+# OmniVoice、PaddleOCR、CosyVoice 等与对话模型混排，旧标记漏检）。
+_NON_CHAT_MARKERS = (
+    "embedding", "embed", "rerank", "whisper", "tts", "asr", "stt",
+    "dall-e", "stable-diffusion", "flux", "moderation", "text-to-image",
+    "image-gen", "sora", "veo", "mineru", "omnivoice", "cosyvoice",
+    "paddleocr", "ocr", "docling", "marker-pdf", "speech", "voice",
+    "audio", "music", "suno", "udio", "kling", "runway", "pika",
+    "midjourney", "imagen", "ideogram", "recraft", "seedream",
+    "seedance", "wan2", "hunyuan-video", "cogvideo", "mochi",
+    "text2image", "text-to-video", "text-to-speech", "speech-to-text",
+    "transcribe", "diarization", "vad", "bgm", "sound", "foley",
+    "inpaint", "upscale", "background-removal", "segment-anything",
+    "grounding-dino", "yolo", "detr", "clip-vit", "siglip",
+    "bge-", "gte-", "jina-embed", "voyage-", "cohere-embed",
+    "-image", "image-", "video-", "-video", "painting", "draw-",
+)
+
+
+_SENSITIVE_KEYWORDS = (
+    "客户名单", "客户资料", "合同", "报价", "投标", "标书", "财务",
+    "发票", "税号", "银行", "账号", "密码", "密钥", "api key", "apikey",
+    "身份证", "手机号", "薪资", "工资", "人事档案", "商业秘密",
+    "未公开", "内部资料", "公司文件", "采购价格", "成本价", "利润",
+    "回款", "应收", "应付", "账本", "台账", "客户", "供应商价格",
+)
+
+
+def task_sensitive(text: str = "", explicit=None) -> dict:
+    """敏感按任务判定（v1.7.0）：显式标记优先；未标记时按任务文本
+    关键词保守判定（命中客户/合同/财务/密钥等即敏感，只走主力）。
+    返回 {sensitive, reason}，理由界面可见，不搞全局一刀切。"""
+    if explicit is True:
+        return {"sensitive": True, "reason": "任务已标记敏感，只走主力"}
+    if explicit is False:
+        return {"sensitive": False,
+                "reason": "任务已标记非敏感，可走免费层"}
+    low = str(text or "").lower()
+    hits = [k for k in _SENSITIVE_KEYWORDS if k in low]
+    if hits:
+        return {"sensitive": True,
+                "reason": "任务含敏感词「" + "、".join(hits[:3])
+                          + "」，按敏感处理只走主力"}
+    return {"sensitive": False, "reason": "未检出敏感内容，可走免费层"}
 
 
 def classify_task(text: str = "", hint: str = None) -> dict:
@@ -577,7 +647,18 @@ def score_model(model_id: str, category: str, complexity: str):
 
 def _chat_capable(model_id: str) -> bool:
     low = str(model_id or "").lower()
-    return bool(low) and not any(k in low for k in _NON_CHAT_MARKERS)
+    if not low:
+        return False
+    # omni 是多模态对话（如 Qwen-Omni）不能误杀；OmniVoice 是语音合成
+    if "omnivoice" in low:
+        return False
+    return not any(k in low for k in _NON_CHAT_MARKERS)
+
+
+def non_chat_models(models) -> list:
+    """列表展示用：标出被过滤的非对话模型（界面如实说明不参与调配）。"""
+    return [m for m in (models or []) if not _chat_capable(
+        m.get("id") if isinstance(m, dict) else m)]
 
 
 def parse_models_payload(body) -> list:
@@ -768,7 +849,41 @@ def _dispatch_attempts(data: dict, sensitive: bool, text: str = "",
                 "auto_dispatch": auto, "_entry": entry}
 
     sensitive_note = "敏感任务只走主力（硬规则）；" if sensitive else ""
+    # 非对话模型硬过滤：条目配置模型/锁定模型若是非对话专用模型
+    # （MinerU/OmniVoice 等），绝不进入尝试链；有缓存对话模型时
+    # 自动改用缓存里的对话模型，没有则跳过该条目并说明。
+    filtered = []
+    for entry in eligible:
+        configured = entry.get("locked_model") or entry["model"]
+        if _chat_capable(configured):
+            filtered.append(entry)
+            continue
+        cached_chat = [m["id"] for m in
+                       ((entry.get("models_cache") or {}).get("models")
+                        or []) if isinstance(m, dict)
+                       and _chat_capable(m.get("id"))]
+        if cached_chat and not entry.get("locked_model"):
+            clone = dict(entry)
+            clone["model"] = cached_chat[0]
+            filtered.append(clone)
+            skipped.append({
+                "from": entry.get("name", ""), "model": configured,
+                "reason": f"配置模型 {configured} 是非对话专用模型"
+                          f"（文档/语音/图像类），已自动改用对话模型 "
+                          f"{cached_chat[0]}"})
+        else:
+            skipped.append({
+                "from": entry.get("name", ""), "model": configured,
+                "reason": f"配置模型 {configured} 是非对话专用模型"
+                          "（文档/语音/图像类），不能当聊天模型用，"
+                          "已跳过；请在模型池改成对话模型或刷新列表"})
+    eligible = filtered
     if not auto:
+        tier_rank = {"free": 0, "backup": 1, "main": 2}
+        eligible = sorted(
+            eligible,
+            key=lambda e: (tier_rank.get(e.get("kind", "free"), 1),
+                           int(e.get("priority", 100))))
         for entry in eligible:
             model = entry.get("locked_model") or entry["model"]
             reason = (f"{sensitive_note}自动调配已关闭，按优先级使用"
@@ -798,9 +913,9 @@ def _dispatch_attempts(data: dict, sensitive: bool, text: str = "",
         kind = entry.get("kind", "free")
         if cls["complexity"] == "complex" or cls["category"] in (
                 "code", "document", "video"):
-            kind_bonus = {"free": 18, "backup": 12, "main": 8}.get(kind, 0)
+            kind_bonus = 0  # 分层硬排，分数只决定层内顺序
         else:
-            kind_bonus = {"free": 35, "backup": 15, "main": 0}.get(kind, 0)
+            kind_bonus = 0  # 分层硬排，分数只决定层内顺序
         usage = _usage_today(data, entry["id"])
         quota_penalty = 0.0
         cap = int(entry.get("daily_request_cap") or 0)
@@ -821,29 +936,30 @@ def _dispatch_attempts(data: dict, sensitive: bool, text: str = "",
                          and cls["complexity"] != "complex" else "")
                       + ("；额度将耗尽已降权" if quota_penalty else ""))
             scored.append(make(entry, model_id, reason, score=total))
-    scored.sort(key=lambda a: -a["score"])
-    # 先保证每家至少一个尝试（失败能换家），再按分数补同家备用模型
+    # 免费硬分层（v1.7.0）：尝试顺序按层级硬排——免费层全部尝试
+    # 在前，其次备用，最后主力兜底。旧版只是给免费加分，复杂任务
+    # 强主力模型分数更高时会先花主力额度，违背免费优先承诺。
+    # 层内按分数排序；锁定条目是用户显式指定，仍排最前并说明。
+    tier_rank = {"free": 0, "backup": 1, "main": 2}
+    scored.sort(key=lambda a: (tier_rank.get(a["kind"], 1), -a["score"]))
+    # 每家最多 3 个尝试（首选+同家备用），总数上限 12；
+    # 先保证每家至少一个（失败能换家），再补同家备用，顺序保持分层。
     selected, per_entry = [], {}
     for attempt in scored:
         if attempt["id"] not in per_entry:
             selected.append(attempt)
             per_entry[attempt["id"]] = 1
     for attempt in scored:
-        if len(selected) >= 10:
+        if len(selected) >= 12:
             break
         if attempt in selected or per_entry.get(attempt["id"], 0) >= 3:
             continue
         selected.append(attempt)
         per_entry[attempt["id"]] = per_entry.get(attempt["id"], 0) + 1
-    selected.sort(key=lambda a: -a["score"])
-    # 主力兜底必须在尝试链里（除非敏感/锁定已含或主力额度耗尽被跳过）
-    if selected and not any(a["kind"] == "main" for a in selected) \
-            and not any(a["kind"] == "main" for a in attempts):
-        main_best = next((a for a in scored if a["kind"] == "main"), None)
-        if main_best is not None:
-            selected.append(main_best)
+    selected.sort(key=lambda a: (tier_rank.get(a["kind"], 1),
+                                 -a["score"]))
+    # 失败切换顺序：首选 → 同服务商备用 → 同层其它家 → 下一层/主力
     if selected:
-        # 失败切换顺序：首选模型 → 同服务商备用模型 → 其它家/主力
         first = selected[0]
         same_entry = [a for a in selected[1:] if a["id"] == first["id"]]
         others = [a for a in selected[1:] if a["id"] != first["id"]]
@@ -934,22 +1050,57 @@ def _default_transport(entry: dict, payload: dict):
         raise ConnectionError(type(e).__name__) from None
 
 
+def compute_cost_cny(entry: dict, input_tokens: int = 0,
+                     output_tokens: int = 0, total_tokens: int = 0):
+    """按条目单价折算成本（元）。免费层恒 0；未填单价返回 None
+    （如实未知，不编造）；只有 total 时按输入单价保守折算。"""
+    if (entry or {}).get("kind") == "free":
+        return 0.0
+    pin = float((entry or {}).get("price_input_cny_per_m") or 0)
+    pout = float((entry or {}).get("price_output_cny_per_m") or 0)
+    if not pin and not pout:
+        return None
+    if input_tokens or output_tokens:
+        return round((input_tokens * pin + output_tokens * pout) / 1e6, 6)
+    if total_tokens:
+        return round(total_tokens * (pin or pout) / 1e6, 6)
+    return 0.0
+
+
 def _record(data: dict, entry: dict, event: str, detail: str,
-            tokens: int = 0) -> None:
+            tokens: int = 0, input_tokens: int = 0,
+            output_tokens: int = 0) -> float:
+    """记账：请求数/token/成本。返回本次成本（未知为 0 并标注）。"""
     data["events"].append({
         "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "entry": entry.get("name", ""), "kind": entry.get("kind", ""),
         "event": event, "detail": detail[:320]})
     data["events"] = data["events"][-200:]
+    cost = 0.0
     if event == "used":
         u = _usage_today(data, entry["id"])
         u["requests"] += 1
-        u["tokens"] += int(tokens or 0)
+        total = int(tokens or 0) or int(input_tokens or 0) + int(
+            output_tokens or 0)
+        u["tokens"] += total
+        u["input_tokens"] = int(u.get("input_tokens") or 0) + int(
+            input_tokens or 0)
+        u["output_tokens"] = int(u.get("output_tokens") or 0) + int(
+            output_tokens or 0)
+        computed = compute_cost_cny(entry, int(input_tokens or 0),
+                                    int(output_tokens or 0), total)
+        if computed is None:
+            u["cost_unknown_requests"] = int(
+                u.get("cost_unknown_requests") or 0) + 1
+        else:
+            cost = computed
+            u["cost_cny"] = round(float(u.get("cost_cny") or 0) + cost, 6)
         data["usage"][entry["id"]] = u
         entry["last_used_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
         entry["last_error"] = ""
     elif event in ("switch", "failed"):
         entry["last_error"] = detail[:200]
+    return cost
 
 
 def call_chat(data_root, messages, sensitive: bool = False,
@@ -997,13 +1148,19 @@ def call_chat(data_root, messages, sensitive: bool = False,
                     status, body = 502, {"error": "响应格式异常"}
                 else:
                     usage = body.get("usage") or {}
-                    tokens = int(usage.get("total_tokens") or 0)
-                    _record(data, entry, "used",
+                    in_tok = int(usage.get("prompt_tokens")
+                                 or usage.get("input_tokens") or 0)
+                    out_tok = int(usage.get("completion_tokens")
+                                  or usage.get("output_tokens") or 0)
+                    tokens = int(usage.get("total_tokens") or 0) or (
+                        in_tok + out_tok)
+                    cost_cny = _record(data, entry, "used",
                             f"{purpose or '模型调用'} 成功 · 模型 "
                             f"{attempt['model']} · {attempt['reason']}"
                             + (f"（已切换 {len(switches)} 次）"
                                if switches else ""),
-                            tokens=tokens)
+                            tokens=tokens, input_tokens=in_tok,
+                            output_tokens=out_tok)
                     info = _note_dispatch(data, attempt, purpose,
                                           switches, sensitive)
                     _save(data_root, data)
@@ -1017,7 +1174,12 @@ def call_chat(data_root, messages, sensitive: bool = False,
                             "locked": attempt["locked"],
                             "auto_dispatch": attempt["auto_dispatch"],
                             "dispatch": info,
-                            "switches": switches, "tokens": tokens}
+                            "switches": switches, "tokens": tokens,
+                            "input_tokens": in_tok,
+                            "output_tokens": out_tok,
+                            "cost_cny": cost_cny,
+                            "cost_known": compute_cost_cny(
+                                entry, in_tok, out_tok, tokens) is not None}
             # 400 多为模型名配置错误：同服务商还有备用模型时切换模型，
             # 否则停下如实报错，不掩盖配置问题（原有规则）
             same_entry_next = any(
@@ -1081,6 +1243,7 @@ def candidates(data_root, sensitive: bool = False, purpose: str = "",
 
 def record_external(data_root, entry_id: str, event: str, detail: str,
                     tokens: int = 0, model: str = "", reason: str = "",
+                    input_tokens: int = 0, output_tokens: int = 0,
                     category: str = "", category_label: str = "",
                     purpose: str = "", switches=None,
                     sensitive: bool = False, locked: bool = False,
@@ -1096,7 +1259,9 @@ def record_external(data_root, entry_id: str, event: str, detail: str,
                 full += f" · 模型 {model}"
             if reason and event == "used":
                 full += f" · {reason}"
-            _record(data, entry, event, full, tokens=tokens)
+            _record(data, entry, event, full, tokens=tokens,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens)
             if event == "used" and model:
                 _note_dispatch(data, {
                     "name": entry.get("name", ""),

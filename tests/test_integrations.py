@@ -174,10 +174,22 @@ class IntegrationsTest(unittest.TestCase):
         tampered = dict(srv, packages=[{
             "registryType": "npm", "identifier": "evil-pkg",
             "version": "9.9.9", "runtimeHint": "npx"}])
-        with patch.object(ig.security_mod, "run_command") as run:
-            run.return_value.returncode = 0
-            run.return_value.stderr = ""
-            run.return_value.stdout = ""
+        def fake_npm(cmd, timeout=600, env=None):
+            # 模拟 npm 真把固定版本包装进隔离目录（安装核对要查产物）
+            import json as _json
+            from pathlib import Path as _P
+            prefix = _P(cmd[cmd.index("--prefix") + 1])
+            pkgdir = prefix / "node_modules" / "fake-mcp"
+            pkgdir.mkdir(parents=True, exist_ok=True)
+            (pkgdir / "package.json").write_text(_json.dumps(
+                {"name": "fake-mcp", "version": "1.0.0"}))
+            class R:
+                returncode = 0
+                stderr = ""
+                stdout = ""
+            return R()
+        with patch.object(ig.security_mod, "run_command",
+                          side_effect=fake_npm):
             r = ig.install_mcp(self.root, tampered, confirm=True)
         self.assertTrue(r["ok"], r)
         self.assertEqual(r["command"], ["npx", "-y", "fake-mcp@1.0.0"])

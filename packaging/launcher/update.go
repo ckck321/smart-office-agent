@@ -37,13 +37,76 @@ import (
 const exeName = "智能办公室Agent.exe"
 
 type updateManifest struct {
-	Version   string `json:"version"`
-	Zip       string `json:"zip"`
-	Sha256    string `json:"sha256"`
-	Repo      string `json:"repo"`
-	StagedAt  string `json:"staged_at,omitempty"`
-	Attempts  int    `json:"attempts,omitempty"`
-	LastError string `json:"last_error,omitempty"`
+	Version      string   `json:"version"`
+	Zip          string   `json:"zip"`
+	Sha256       string   `json:"sha256"`
+	Repo         string   `json:"repo"`
+	StagedAt     string   `json:"staged_at,omitempty"`
+	Attempts     int      `json:"attempts,omitempty"`
+	LastError    string   `json:"last_error,omitempty"`
+	Tier         string   `json:"tier,omitempty"`
+	ChangedFiles []string `json:"changed_files,omitempty"`
+	ChangedCount int      `json:"changed_count,omitempty"`
+	HotUpgrade   bool     `json:"hot_upgrade,omitempty"`
+}
+
+// zip 解压上限（防 zip 炸弹）与热升级分级范围，与 app/updater.py 同口径
+const (
+	maxZipEntries      = 20000
+	maxZipUncompressed = 1024 * 1024 * 1024
+	maxZipSingleFile   = 512 * 1024 * 1024
+	maxZipRatio        = 200
+	maxUpdateAttempts  = 5
+)
+
+func isTierAPath(rel string) bool {
+	rel = filepath.ToSlash(rel)
+	switch rel {
+	case "_internal/run.py", "_internal/README.md",
+		"_internal/THIRD_PARTY_NOTICES.md", "使用说明.txt":
+		return true
+	}
+	for _, pfx := range []string{"_internal/app/", "_internal/static/",
+		"_internal/docs/"} {
+		if strings.HasPrefix(rel, pfx) {
+			return true
+		}
+	}
+	return false
+}
+
+func recordUpdateStat(ok bool, version string, hot bool) {
+	path := filepath.Join(exeRoot, "update-stats.json")
+	stats := map[string]any{"attempts": 0, "successes": 0,
+		"failures": 0, "hot_successes": 0}
+	if data, err := os.ReadFile(path); err == nil {
+		_ = json.Unmarshal(data, &stats)
+	}
+	num := func(k string) int {
+		if v, ok := stats[k].(float64); ok {
+			return int(v)
+		}
+		return 0
+	}
+	stats["attempts"] = num("attempts") + 1
+	if ok {
+		stats["successes"] = num("successes") + 1
+		if hot {
+			stats["hot_successes"] = num("hot_successes") + 1
+		}
+	} else {
+		stats["failures"] = num("failures") + 1
+	}
+	stats["last_version"] = version
+	stats["last_at"] = time.Now().Format("2006-01-02T15:04:05")
+	if ok {
+		stats["last_result"] = "ok"
+	} else {
+		stats["last_result"] = "failed"
+	}
+	delete(stats, "success_rate")
+	delete(stats, "success_rate_label")
+	_ = writeJSONAtomic(path, stats)
 }
 
 type updateJournal struct {
@@ -210,6 +273,32 @@ func extractUpdate(zipPath, dest string) (string, error) {
 		return "", err
 	}
 	defer r.Close()
+	if len(r.File) > maxZipEntries {
+		return "", fmt.Errorf("更新包条目过多（%d），已拒绝解压", len(r.File))
+	}
+	var totalUncompressed uint64
+	seenLower := map[string]string{}
+	for _, f := range r.File {
+		totalUncompressed += f.UncompressedSize64
+		if totalUncompressed > maxZipUncompressed {
+			return "", fmt.Errorf("更新包解压后过大，已拒绝（防 zip 炸弹）")
+		}
+		if f.UncompressedSize64 > maxZipSingleFile {
+			return "", fmt.Errorf("更新包单文件过大：%s，已拒绝", f.Name)
+		}
+		if f.CompressedSize64 > 0 && f.UncompressedSize64 > 10*1024*1024 &&
+			f.UncompressedSize64/f.CompressedSize64 > maxZipRatio {
+			return "", fmt.Errorf("更新包压缩比异常：%s，已拒绝（防 zip 炸弹）", f.Name)
+		}
+		// 大小写保留：Windows 不区分大小写，仅大小写不同的路径
+		// 会互相覆盖，拒绝而非静默丢文件
+		lower := strings.ToLower(filepath.ToSlash(f.Name))
+		if prev, dup := seenLower[lower]; dup && prev != f.Name {
+			return "", fmt.Errorf(
+				"更新包含仅大小写不同的路径（%s / %s），已拒绝", prev, f.Name)
+		}
+		seenLower[lower] = f.Name
+	}
 	for _, f := range r.File {
 		if f.Mode()&os.ModeSymlink != 0 {
 			return "", fmt.Errorf("更新包含符号链接：%s", f.Name)
@@ -236,7 +325,7 @@ func extractUpdate(zipPath, dest string) (string, error) {
 			src.Close()
 			return "", err
 		}
-		_, copyErr := io.Copy(out, src)
+		_, copyErr := io.Copy(out, io.LimitReader(src, maxZipSingleFile+1))
 		src.Close()
 		closeErr := out.Close()
 		if copyErr != nil {
@@ -271,11 +360,17 @@ func renameWithRetry(src, dst string) error {
 }
 
 func isPreservedName(name string) bool {
-	return name == "data" || name == "knowledge" ||
+	// 大小写不敏感：用户文件夹里 Data/KNOWLEDGE 同样是数据，
+	// 绝不能被当程序文件搬走（Windows 文件系统不区分大小写）
+	lower := strings.ToLower(name)
+	return lower == "data" || lower == "knowledge" ||
 		name == "数据在本机.txt" || name == "便携模式.txt" ||
-		strings.HasPrefix(name, ".update") ||
-		name == "update-pending.json" || name == "update-result.json" ||
-		name == "update-restart-request.json" || name == "update-journal.json"
+		strings.HasPrefix(lower, ".update") ||
+		lower == "update-pending.json" || lower == "update-result.json" ||
+		lower == "update-restart-request.json" ||
+		lower == "update-journal.json" ||
+		lower == "update-hot-request.json" ||
+		lower == "update-stats.json"
 }
 
 func programItemNames(src string) ([]string, error) {
@@ -434,13 +529,18 @@ func applyPendingUpdate() bool {
 			"已是 "+m.Version+"，无需更新", "", m.Attempts)
 		return false
 	}
-	restartRequested := false
-	if _, err := os.Stat(filepath.Join(exeRoot, "update-restart-request.json")); err == nil {
-		restartRequested = true
-	}
-	if m.Attempts >= 5 && !restartRequested {
+	if m.Attempts >= maxUpdateAttempts {
+		// 重试逃生：达上限隔离清单，软件正常打开旧版不再每次
+		// 启动都重试卡住；用户可在软件里点检查更新重新下载，
+		// 或完整解压新版覆盖（保留 data 与 knowledge）。
+		quarantine := filepath.Join(exeRoot, "update-pending.disabled.json")
+		_ = os.Rename(manifestPath, quarantine)
+		_ = os.Remove(filepath.Join(exeRoot, "update-restart-request.json"))
+		recordUpdateStat(false, m.Version, false)
 		writeUpdateResult("manual_needed", false, true, m.Version,
-			"自动更新已重试多次未成功：请关闭旧版窗口后完整解压新版覆盖软件文件夹，保留 data 与 knowledge；或在软件里点「立即重启更新」再试一次",
+			"自动更新已重试多次未成功，已暂停自动重试，旧版可正常使用。"+
+				"请在软件里点「检查更新」重新下载，或完整解压新版覆盖"+
+				"软件文件夹（保留 data 与 knowledge）",
 			m.LastError, m.Attempts)
 		return false
 	}
@@ -573,6 +673,7 @@ func applyPendingUpdate() bool {
 	_ = os.Remove(filepath.Join(exeRoot, "update-restart-request.json"))
 	_ = os.Remove(zipPath)
 	_ = os.Remove(journalPath())
+	recordUpdateStat(true, m.Version, false)
 	writeUpdateResult("updated", true, false, m.Version,
 		"已更新到 "+m.Version+"，data 与 knowledge 原样保留；旧程序备份在 .update-backup/"+stamp,
 		"", m.Attempts)
@@ -582,4 +683,126 @@ func applyPendingUpdate() bool {
 		return false
 	}
 	return true
+}
+
+// applyHotUpdate TierA 热升级：窗口不关，只换 Python/static/docs
+// 文件。调用方（main）负责先停后端、成功后重启后端并刷新界面；
+// 任一步失败整批回滚旧文件，调用方重启旧后端，资料永不触碰。
+// 返回 (applied, error)。清单不是 TierA 或实际变更含 TierB
+// 文件时拒绝（防清单被篡改把 exe 变更伪装成热升级）。
+func applyHotUpdate() (bool, error) {
+	manifestPath := filepath.Join(exeRoot, "update-pending.json")
+	data, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return false, fmt.Errorf("没有待热升级的新版")
+	}
+	var m updateManifest
+	if json.Unmarshal(data, &m) != nil || m.Zip == "" || m.Version == "" {
+		return false, fmt.Errorf("更新清单损坏，请点检查更新重新下载")
+	}
+	if m.Tier != "A" {
+		return false, fmt.Errorf("这一版含桌面程序变更，不能热升级，请重启更新")
+	}
+	if !semverGreater(m.Version, appVersion) {
+		_ = os.Remove(manifestPath)
+		return false, fmt.Errorf("已是 %s，无需更新", m.Version)
+	}
+	unlock, ok := acquireUpdateLock()
+	if !ok {
+		return false, fmt.Errorf("另一个更新正在进行，请稍后再试")
+	}
+	defer unlock()
+	zipPath, err := safeJoin(exeRoot, m.Zip)
+	if err != nil {
+		return false, err
+	}
+	raw, err := os.ReadFile(zipPath)
+	if err != nil {
+		return false, fmt.Errorf("更新包暂未就绪：%w", err)
+	}
+	sum := sha256.Sum256(raw)
+	if m.Sha256 == "" || !strings.EqualFold(hex.EncodeToString(sum[:]), m.Sha256) {
+		recordUpdateStat(false, m.Version, true)
+		return false, fmt.Errorf("更新包 SHA256 校验失败，已拒绝热升级")
+	}
+	stamp := time.Now().Format("20060102-150405")
+	work := filepath.Join(exeRoot, ".update", "hot-extract-"+stamp)
+	src, err := extractUpdate(zipPath, work)
+	if err != nil {
+		_ = os.RemoveAll(work)
+		return false, err
+	}
+	defer os.RemoveAll(work)
+	if err := validateProgramTree(src, m.Version); err != nil {
+		recordUpdateStat(false, m.Version, true)
+		return false, err
+	}
+	// 逐文件对比：只换内容变化的 TierA 文件；发现 TierB 变更拒绝
+	type change struct{ rel, staged, current, backup string }
+	var changes []change
+	backupRoot := filepath.Join(exeRoot, ".update-backup", "hot-"+stamp)
+	err = filepath.Walk(src, func(p string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return err
+		}
+		rel, _ := filepath.Rel(src, p)
+		relSlash := filepath.ToSlash(rel)
+		if isPreservedName(strings.Split(relSlash, "/")[0]) {
+			return nil
+		}
+		current := filepath.Join(exeRoot, rel)
+		stagedData, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		if curData, err := os.ReadFile(current); err == nil &&
+			sha256.Sum256(curData) == sha256.Sum256(stagedData) {
+			return nil // 未变化
+		}
+		if !isTierAPath(relSlash) {
+			return fmt.Errorf("变更含桌面程序/运行时文件 %s，不能热升级，请重启更新", relSlash)
+		}
+		changes = append(changes, change{rel, p, current,
+			filepath.Join(backupRoot, rel)})
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	// 备份旧文件后逐个原子替换；失败整批回滚
+	var done []change
+	rollback := func(reason error) (bool, error) {
+		for _, c := range done {
+			_ = os.Remove(c.current)
+			if _, err := os.Stat(c.backup); err == nil {
+				_ = renameWithRetry(c.backup, c.current)
+			}
+		}
+		recordUpdateStat(false, m.Version, true)
+		writeUpdateResult("hot_rolled_back", false, true, m.Version,
+			"热升级未完成，已自动回滚到旧版且资料保留；可点重启更新完成",
+			reason.Error(), m.Attempts)
+		return false, reason
+	}
+	for _, c := range changes {
+		if _, err := os.Stat(c.current); err == nil {
+			if err := renameWithRetry(c.current, c.backup); err != nil {
+				return rollback(fmt.Errorf("备份 %s 失败：%w", c.rel, err))
+			}
+		}
+		done = append(done, c)
+		if err := renameWithRetry(c.staged, c.current); err != nil {
+			return rollback(fmt.Errorf("替换 %s 失败：%w", c.rel, err))
+		}
+	}
+	if err := validateProgramTree(exeRoot, m.Version); err != nil {
+		return rollback(fmt.Errorf("热升级后完整性校验失败：%w", err))
+	}
+	_ = os.Remove(manifestPath)
+	_ = os.Remove(zipPath)
+	recordUpdateStat(true, m.Version, true)
+	writeUpdateResult("hot_updated", true, false, m.Version,
+		"已热升级到 "+m.Version+"（窗口未关），data 与 knowledge 原样保留；"+
+			"旧文件备份在 .update-backup/hot-"+stamp, "", m.Attempts)
+	return true, nil
 }

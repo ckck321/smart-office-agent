@@ -12,7 +12,7 @@ class SalesCategoryTest(unittest.TestCase):
     def test_category_and_count(self):
         counts = Counter(p["category"] for p in cap.CATALOG)
         self.assertEqual(counts["sales"], 9)
-        self.assertEqual(len(cap.CATALOG), 118)
+        self.assertEqual(len(cap.CATALOG), 120)
         self.assertIn("销售管理", dict(cap.CATEGORIES)["sales"])
 
     def test_packs_cover_six_areas(self):

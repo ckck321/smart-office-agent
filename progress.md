@@ -502,3 +502,8 @@ pythonw 再开，或覆盖本版后双击（启动器自动清理残留）。
 
 - 健康探针先就绪、Store 后台初始化、阶段/日志实时显示；去除启动全库 quick_check。
 - 60 秒超时清残留重试、端口占用换端口、一键修复重开后旧进程退出。
+
+## v1.7.0 专家深审修复+热升级（2026-12-30）
+- 知识库索引/list_docs SQL过滤+统计缓存/PDF内置pypdf/OCR隔离路径；模型非对话过滤（MinerU/OmniVoice等）/免费硬分层/成本记账/DeerFlow usage_metadata/敏感按任务；MCP版本全锁定/安全参数真下发/安装产物核对/AGPL不自动装/真注册DeerFlow extensions_config（密钥只写环境引用）；更新VBS ASCII+UTF16LE/SHA多格式/重试5次隔离逃生/大小写保留/zip上限/重定向剥离授权/版本一致校验；UI Token监听泄漏/版本号裁切/响应式/建线语音字面量/模型池导航/派活吸底目的必填+敏感开关/向导默认AMD预设；启动迁移单例锁/后台门闩/读路径免DDL。
+- 热升级分级：TierA（只改Python/static/docs）窗口不关停后端换文件重启刷新失败回滚，TierB（exe/运行时/vendor）重开一次，成功率显示。v1.6.7→v1.7.0含启动器变更需重启一次如实文案，之后小更新热升级。
+- 开源：随包pypdf 7.4.2 BSD/openpyxl 3.1.5+et_xmlfile MIT固定哈希，python-pptx能力包，MCP新增DBHub 2.9.0/百度地图1.0.5（MIT）。报告docs/EXPERT-REVIEW-v1.7.0.md，截图docs/ui-screenshots/v170/。Python 450测试全绿；Go Windows交叉vet+测试二进制编译通过，Windows实机热升级/真实Key/DeerFlow真执行待实机确认。

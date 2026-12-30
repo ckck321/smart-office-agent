@@ -45,6 +45,22 @@ VERIFIED_TTL = timedelta(hours=24)
 SCHEMA_VERSION = upgrade_mod.GLOBAL_SCHEMA_VERSION
 LINE_SCHEMA_VERSION = upgrade_mod.LINE_SCHEMA_VERSION
 
+# v1.7.0 启动迁移单例锁：同一数据目录同一时刻只允许一个迁移执行
+# （进程内按 root 锁 + 跨进程 lockfile）。旧版 deadline worker、
+# 延期重试、finish 线程与热升级重启后端可并发跑 _run_upgrade，
+# 整批备份/回滚互相踩踏是 database is locked 与半迁移的来源。
+_migration_locks = {}
+_migration_locks_guard = threading.Lock()
+_wal_ready_paths = set()
+_line_schema_ready = set()
+
+
+def _migration_lock_for(root):
+    key = str(Path(root).resolve())
+    with _migration_locks_guard:
+        return _migration_locks.setdefault(key, threading.Lock())
+
+
 PERMISSION_DEFAULTS = {
     "allow_web_search": True,
     "allow_file_write": True,
@@ -674,6 +690,25 @@ class Store:
                 return
 
     def _run_upgrade(self):
+        """迁移单例入口：同目录并发调用排队串行，绝不并行迁移。"""
+        lock = _migration_lock_for(self.root)
+        if not lock.acquire(timeout=120):
+            return {"deferred": True, "probe_timeout": True,
+                    "current_version": VERSION,
+                    "version_label": VERSION_LABEL,
+                    "message": "已有迁移正在进行，本次延期，"
+                               "完成后自动衔接，数据没有丢失。",
+                    "locked_paths": [], "wal_files": [], "steps": [],
+                    "knowledge": {"docs": 0, "chunks": 0,
+                                  "reabsorbed": False},
+                    "counts_before": {}, "counts_after": {},
+                    "reabsorbed": False}
+        try:
+            return self._run_upgrade_locked()
+        finally:
+            lock.release()
+
+    def _run_upgrade_locked(self):
         """启动升级保障：识别旧版→整批备份→增量迁移→校验/回滚。
 
         v1.6.4：数据库被残留旧进程锁住时先等待重试；结构已是最新
@@ -912,10 +947,12 @@ class Store:
         conn = sqlite3.connect(str(path), timeout=5, factory=_Conn)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=5000")
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-        except sqlite3.Error:
-            pass
+        if str(path) not in _wal_ready_paths:
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                _wal_ready_paths.add(str(path))
+            except sqlite3.Error:
+                pass
         _chmod(path, 0o600)
         for suffix in ("-wal", "-shm"):
             side = Path(str(path) + suffix)
@@ -1137,8 +1174,14 @@ class Store:
         return self.lines_dir / str(line_id)
 
     def connect_line(self, line_id):
-        conn = self._connect(self.line_dir(line_id) / "line.db")
-        # 旧线库迁移（幂等、开销小）；不用 with（退出会关连接）
+        db_path = self.line_dir(line_id) / "line.db"
+        conn = self._connect(db_path)
+        # v1.7.0：读路径免 DDL。旧版每次 connect_line 都执行补列+
+        # 建表 DDL 并 commit，纯读接口也抢写锁；现在同一线库本进程
+        # 只在首次连接时补结构，之后纯连接。迁移/新建线走
+        # _init_line_db 与启动迁移，不依赖这里反复 DDL。
+        if str(db_path) in _line_schema_ready:
+            return conn
         try:
             _ensure_columns(conn, _LINE_MIGRATIONS)
             # 自学习表（旧线库幂等补建）
@@ -1162,6 +1205,7 @@ class Store:
                 "status TEXT NOT NULL DEFAULT 'pending',"
                 "created_at TEXT NOT NULL,decided_at TEXT DEFAULT '');")
             conn.commit()
+            _line_schema_ready.add(str(db_path))
         except sqlite3.Error:
             conn.rollback()
         return conn

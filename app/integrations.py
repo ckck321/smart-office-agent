@@ -508,17 +508,40 @@ for _srv in MCP_CURATED:
     _srv.update(category=_cat, keywords=_kw, roles=_roles)
 del _srv, _cat, _kw, _roles
 
-# 扩充目录：30 个核实过的优秀 MCP，见 mcp_extra.py
-from .mcp_extra import MCP_EXTRA as _MCP_EXTRA
+# 扩充目录：核实过的优秀 MCP，见 mcp_extra.py（版本全部锁定）
+from .mcp_extra import (MCP_EXTRA as _MCP_EXTRA,
+                        MCP_VERSIONS as _MCP_VERSIONS,
+                        MCP_LAUNCH_ARGS as _MCP_LAUNCH_ARGS,
+                        MCP_EXECUTABLES as _MCP_EXECUTABLES)
+_EXTRA_ENV = {
+    # Supabase 安全参数 --project-ref 需用户填项目 ref（非密钥）
+    "com.supabase/mcp-server": [
+        {"name": "SUPABASE_PROJECT_REF",
+         "description": "Supabase 项目 ref（项目设置里查看，限定只能访问该项目）",
+         "isRequired": True, "isSecret": False}],
+    # Kubernetes 默认只暴露只读工具（真下发默认值，不只是文案）
+    "io.github/flux159.mcp-server-kubernetes": [
+        {"name": "ALLOW_ONLY_READONLY_TOOLS",
+         "description": "只暴露只读工具（默认 true）",
+         "isRequired": False, "isSecret": False, "default": "true"}],
+}
 for _row in _MCP_EXTRA:
-    MCP_CURATED.append(_mcp(
-        _row[0], _row[1], _row[2], _row[3], _row[4], "latest", _row[5],
+    _srv = _mcp(
+        _row[0], _row[1], _row[2], _row[3], _row[4],
+        _MCP_VERSIONS.get(_row[0], ""), _row[5],
         _row[7], _row[6],
         env=[{"name": n, "description": d, "isRequired": req,
-              "isSecret": sec} for n, d, req, sec in _row[8]],
+              "isSecret": sec} for n, d, req, sec in _row[8]]
+            + _EXTRA_ENV.get(_row[0], []),
         args_hint=_row[9], source=_row[10], category=_row[11],
-        keywords=_row[12], roles=_row[13]))
-del _row, _MCP_EXTRA
+        keywords=_row[12], roles=_row[13])
+    if _row[0] in _MCP_LAUNCH_ARGS:
+        _srv["packages"][0]["launch_args"] = list(
+            _MCP_LAUNCH_ARGS[_row[0]])
+    if _row[0] in _MCP_EXECUTABLES:
+        _srv["packages"][0]["executable"] = _MCP_EXECUTABLES[_row[0]]
+    MCP_CURATED.append(_srv)
+del _row, _MCP_EXTRA, _srv
 
 MCP_CATEGORIES = sorted({s["category"] for s in MCP_CURATED})
 
@@ -700,8 +723,13 @@ def catalog_server(root, server_id):
         "不能直接提交自定义服务器描述安装")
 
 
-def mcp_launch_command(server):
-    """由 server.json 包信息生成启动命令（不经 shell，参数逐项校验）。"""
+def mcp_launch_command(server, env_values=None):
+    """由 server.json 包信息生成启动命令（不经 shell，参数逐项校验）。
+
+    v1.7.0：安全启动参数（launch_args，如 MongoDB --readOnly、
+    Supabase --read-only）真下发到命令；包名与可执行名不一致时
+    显式指定入口；{env:NAME} 占位用已保存 env 替换，缺失拒绝。
+    """
     pkg = _mcp_package(server)
     if not pkg:
         raise ValidationError(
@@ -730,14 +758,75 @@ def mcp_launch_command(server):
             if a.get("type") == "named" and a.get("name"):
                 args.append(str(a["name"]))
             args.append(str(value))
+    env_values = env_values or {}
+    for raw in pkg.get("launch_args") or []:
+        arg = str(raw)
+        m = re.fullmatch(r"(.+)=\{env:([A-Z0-9_]+)\}", arg)
+        if m:
+            value = str(env_values.get(m.group(2)) or "")
+            if not value:
+                raise ValidationError(
+                    f"缺少必填参数 {m.group(2)}，请在安装时填写后重试")
+            arg = f"{m.group(1)}={value}"
+        args.append(arg)
     if any(not re.match(r"^[A-Za-z0-9_@%+=:,./\\-]+$", x)
            or len(x) > 500 for x in args):
         raise ValidationError("启动参数含不允许的字符，拒绝安装")
+    executable = str(pkg.get("executable") or "")
+    if executable and not re.match(r"^[A-Za-z0-9][\w.-]*$", executable):
+        raise ValidationError(f"可执行名不合法，拒绝安装：{executable[:40]}")
     if pkg["registryType"] == "npm":
         spec = f"{ident}@{version}"
+        if executable:
+            return ["npx", "-y", "--package", spec, executable,
+                    *args], spec
         return ["npx", "-y", spec, *args], spec
     spec = f"{ident}=={version}"
+    if executable and executable != ident:
+        return ["uvx", "--from", spec, executable, *args], spec
     return ["uvx", spec, *args], spec
+
+
+def _verify_installed_artifact(target, pkg, version):
+    """安装成功判定：隔离目录里真有固定版本包才算装好。
+
+    旧版只看 pip/npm 退出码，装错/装空也报已安装。npm 查
+    node_modules/<包>/package.json 版本；pypi 查 dist-info 版本。
+    返回 (ok, 说明)。"""
+    target = Path(target)
+    ident = str(pkg.get("identifier") or "")
+    if pkg.get("registryType") == "npm":
+        pj = target / "node_modules" / ident / "package.json"
+        if not pj.is_file():
+            return False, f"隔离目录里没找到 {ident}，安装未真正完成"
+        try:
+            got = str(json.loads(pj.read_text(
+                encoding="utf-8", errors="ignore")).get("version") or "")
+        except (OSError, ValueError):
+            return False, "已装包的 package.json 损坏，安装未真正完成"
+        if got != version:
+            return False, f"已装版本 {got or '未知'} 与锁定版本 {version} 不一致"
+        return True, f"已核对隔离目录包版本 {ident}@{got}"
+    norm = re.sub(r"[-_.]+", "-", ident).lower()
+    for info in target.glob("*.dist-info"):
+        name = re.sub(r"[-_.]+", "-",
+                      info.name.rsplit("-", 2)[0]).lower() \
+            if info.name.count("-") >= 2 else ""
+        meta = info / "METADATA"
+        got_name = got_version = ""
+        if meta.is_file():
+            for line in meta.read_text(
+                    encoding="utf-8", errors="ignore").splitlines()[:40]:
+                if line.lower().startswith("name:"):
+                    got_name = line.split(":", 1)[1].strip()
+                elif line.lower().startswith("version:"):
+                    got_version = line.split(":", 1)[1].strip()
+        if re.sub(r"[-_.]+", "-", got_name).lower() == norm:
+            if got_version != version:
+                return False, (f"已装版本 {got_version or '未知'} 与"
+                               f"锁定版本 {version} 不一致")
+            return True, f"已核对隔离目录包版本 {ident}=={got_version}"
+    return False, f"隔离目录里没找到 {ident} 的 dist-info，安装未真正完成"
 
 
 def install_mcp(root, server, confirm=False, env_values=None):
@@ -751,7 +840,9 @@ def install_mcp(root, server, confirm=False, env_values=None):
     if not server_id:
         raise ValidationError("缺少 MCP 服务器 id")
     server = catalog_server(root, str(server_id))
-    command, spec = mcp_launch_command(server)
+    # AGPL/GPL 类 MCP 不自动安装：手动安装也须明示许可证义务
+    license_text = str(server.get("license") or "")
+    command, spec = mcp_launch_command(server, env_values or {})
     pkg = _mcp_package(server)
     env_defs = pkg.get("environmentVariables") or []
     env_values = env_values or {}
@@ -817,6 +908,12 @@ def install_mcp(root, server, confirm=False, env_values=None):
         return {"ok": False, "status": "failed",
                 "message": "安装失败（退出码 "
                            f"{r.returncode}）：{(r.stderr or r.stdout or '')[-500:]}"}
+    verified, verify_note = _verify_installed_artifact(
+        target, pkg, str(pkg.get("version") or ""))
+    if not verified:
+        return {"ok": False, "status": "failed",
+                "message": f"安装未通过核对：{verify_note}。"
+                           "未标记为已安装，请重试或检查网络/包源。"}
     env_store = {e["name"]: str(env_values.get(e["name"])
                                 or e.get("default") or "")
                  for e in env_defs if env_values.get(e["name"])
@@ -830,20 +927,22 @@ def install_mcp(root, server, confirm=False, env_values=None):
                         "repository_url", "packages", "curated")},
             "command": command, "spec": spec, "env": env_store,
             "env_dir": str(target),
-            "status_label": "已安装（隔离目录）",
+            "status_label": "已安装（待连通测试）",
+            "verified_artifact": verify_note,
             "installed_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         }
         _save(root, data)
     return {"ok": True, "status": "installed", "command": command,
-            "message": f"已安装固定版本 {spec} 到隔离目录 {target}；"
-                       "可点「连通测试」真实启动并握手验证，再赋予岗位"}
+            "message": f"已安装固定版本 {spec} 到隔离目录 {target}"
+                       f"（{verify_note}）；可点「连通测试」真实启动"
+                       "并握手验证，验证通过才算可用，再赋予岗位"}
 
 
 def _validated_installed_command(root, server_id, rec):
     """已装记录的启动命令必须与服务端目录当前条目生成的命令一致，
     状态文件被篡改成任意命令时拒绝 probe/赋予。"""
     server = catalog_server(root, server_id)
-    expected, spec = mcp_launch_command(server)
+    expected, spec = mcp_launch_command(server, rec.get("env") or {})
     if list(rec.get("command") or []) != expected:
         raise ValidationError(
             "已安装记录的启动命令与服务端目录不一致（可能被篡改），"
@@ -934,6 +1033,15 @@ def probe_mcp(root, server_id, timeout=20):
                          (msg.get("result") or {}).get("tools") or []]
                 break
         if tools or server_info:
+            with _lock:
+                data = _load(root)
+                rec = data["mcp_installed"].get(server_id)
+                if rec is not None:
+                    rec["status_label"] = "已安装并连通 ✓"
+                    rec["probe_ok"] = True
+                    rec["probed_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+                    rec["tools"] = tools[:50]
+                    _save(root, data)
             return {"ok": True, "server_info": server_info, "tools": tools,
                     "message": f"连通成功：服务器 {server_info.get('name', '')} "
                                f"{server_info.get('version', '')}，"
@@ -944,6 +1052,13 @@ def probe_mcp(root, server_id, timeout=20):
             err = (proc.stderr.read() or "")[-400:]
         except Exception:  # noqa: BLE001
             pass
+        with _lock:
+            data = _load(root)
+            rec = data["mcp_installed"].get(server_id)
+            if rec is not None:
+                rec["status_label"] = "已安装，连通测试未通过"
+                rec["probe_ok"] = False
+                _save(root, data)
         return {"ok": False,
                 "message": f"未收到 MCP 握手响应（超时或服务器退出）。{err}"}
     except OSError as e:
@@ -1013,8 +1128,47 @@ def assign_mcp(store, server_id, line_id, role_name=""):
             lst.append(entry)
         _save(store.root, data)
     return {"assigned": [{"server_id": server_id, "role": target["name"]}],
-            "message": f"已赋予岗位「{target['name']}」，执行时注入 MCP "
-                       "启动命令与权限说明"}
+            "message": f"已赋予岗位「{target['name']}」；执行时注册到 "
+                       "DeerFlow extensions_config（本线独立配置，"
+                       "密钥经环境变量注入不写明文），岗位提示词同时"
+                       "注入权限边界"}
+
+
+def mcp_registrations_for_line(store, line_id):
+    """本线已赋予岗位的 MCP 注册清单（供 DeerFlow extensions_config）。
+
+    只含已安装且命令与目录一致的服务器；env 值供启动器注入进程
+    环境，配置文件里只写 $变量引用。未连通测试的也如实标注。
+    """
+    from . import tasks as tasks_mod
+    data = _load(store.root)
+    out, seen = [], set()
+    for role in tasks_mod.list_roles(store, line_id):
+        cp = role.get("capability_pack") or {}
+        for srv in cp.get("mcp_servers") or []:
+            sid = srv.get("id") if isinstance(srv, dict) else None
+            if not sid or sid in seen:
+                continue
+            rec = data["mcp_installed"].get(sid)
+            if not rec:
+                continue
+            try:
+                command, _spec, server = _validated_installed_command(
+                    store.root, sid, rec)
+            except ValidationError:
+                continue
+            seen.add(sid)
+            out.append({
+                "id": sid,
+                "name": (rec.get("server") or {}).get("title")
+                        or sid,
+                "command": command,
+                "env": dict(rec.get("env") or {}),
+                "probe_ok": bool(rec.get("probe_ok")),
+                "status_label": rec.get("status_label", ""),
+                "permissions": server.get("permissions", ""),
+            })
+    return out
 
 
 # ---------- 3. LiteLLM 可选路由后端 ----------

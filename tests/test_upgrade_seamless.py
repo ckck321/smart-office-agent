@@ -99,7 +99,7 @@ class TestSeamlessUpgrade(UpgradeCase):
         line, task = self.make_old_data(data)
         store = Store(data)
         status = store.upgrade_status
-        self.assertEqual(VERSION, "1.6.7")
+        self.assertEqual(VERSION, "1.7.0")
         self.assertTrue(status["migrated_this_start"])
         self.assertTrue(status["show_progress"])
         self.assertEqual(status["from_version"], "1.5.0")

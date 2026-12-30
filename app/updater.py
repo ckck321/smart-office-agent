@@ -37,6 +37,18 @@ DOWNLOAD_HOSTS = {"github.com", "objects.githubusercontent.com",
 PRESERVE_DIRS = {"data", "knowledge"}
 DEFAULT_REPO = "ckck321/smart-office-agent"
 MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
+# zip 解压上限（防 zip 炸弹/磁盘打满）：条目数、总解压、单文件、压缩比
+MAX_ZIP_ENTRIES = 20000
+MAX_ZIP_UNCOMPRESSED = 1024 * 1024 * 1024
+MAX_ZIP_SINGLE_FILE = 512 * 1024 * 1024
+MAX_ZIP_RATIO = 200
+# 热升级分级：只改 Python/static/docs 的更新不关窗口（TierA）；
+# exe/runtime/vendor 变更需重开一次（TierB）。v1.6.7→v1.7.0 含
+# 新启动器，属 TierB，界面如实提示重启一次，之后 TierA 热升级。
+TIER_A_PREFIXES = ("_internal/app/", "_internal/static/",
+                   "_internal/docs/")
+TIER_A_FILES = {"_internal/run.py", "_internal/README.md",
+                "_internal/THIRD_PARTY_NOTICES.md", "使用说明.txt"}
 AUTO_INTERVAL_SECONDS = 6 * 3600
 TOKEN_CREATE_URL = ("https://github.com/settings/personal-access-tokens/new"
                     "?name=smart-office-agent-update&description="
@@ -159,6 +171,26 @@ def _headers(cfg, accept="application/vnd.github+json"):
     return h
 
 
+class _StripTokenRedirect(urllib.request.HTTPRedirectHandler):
+    """重定向剥离 Token：GitHub 资产下载会 302 到
+    objects.githubusercontent.com 等签名地址，urllib 默认把
+    Authorization 原样转发，私有仓库 Token 会泄给重定向目标。
+    跨主机重定向一律去掉 Authorization，且目标必须是 GitHub 域。"""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urllib.parse.urlparse(newurl)
+        if parsed.scheme != "https" or \
+                parsed.hostname not in DOWNLOAD_HOSTS:
+            raise ValidationError(
+                f"拒绝重定向到非 GitHub 地址：{parsed.hostname}")
+        new_req = super().redirect_request(
+            req, fp, code, msg, headers, newurl)
+        if new_req is not None:
+            old_host = urllib.parse.urlparse(req.full_url).hostname
+            if parsed.hostname != old_host:
+                new_req.remove_header("Authorization")
+        return new_req
+
+
 def _open(url, cfg, accept="application/vnd.github+json", timeout=30,
           opener=None):
     parsed = urllib.parse.urlparse(url)
@@ -167,20 +199,130 @@ def _open(url, cfg, accept="application/vnd.github+json", timeout=30,
     req = urllib.request.Request(url, headers=_headers(cfg, accept))
     if opener is not None:
         return opener(req, timeout=timeout)
-    return urllib.request.urlopen(req, timeout=timeout)
+    return urllib.request.build_opener(
+        _StripTokenRedirect()).open(req, timeout=timeout)
 
 
 def _asset_checksum(release, asset):
-    digest = str(asset.get("digest") or "")
-    if digest.startswith("sha256:") and SHA256_RE.fullmatch(digest[7:]):
-        return digest[7:].lower()
-    name = asset.get("name") or ""
-    for line in str(release.get("body") or "").splitlines():
+    """取资产 SHA256，兼容多种真实格式（旧版只认同行，Release
+    说明里「文件名一行、SHA256 下一行」时取不到而拒绝自动安装）：
+    1. GitHub digest 字段 sha256:<hex>（大小写/空白容忍）；
+    2. 说明中资产名同行或紧随其后 3 行内的 SHA256；
+    3. SHA256SUMS 风格「<hex>  <文件名>」任意行。"""
+    digest = str(asset.get("digest") or "").strip()
+    m = re.fullmatch(r"(?i)sha256:\s*([0-9a-f]{64})", digest)
+    if m:
+        return m.group(1).lower()
+    if re.fullmatch(r"(?i)[0-9a-f]{64}", digest):
+        return digest.lower()
+    name = str(asset.get("name") or "")
+    lines = str(release.get("body") or "").splitlines()
+    for i, line in enumerate(lines):
+        # SHA256SUMS 风格：hex 在前、文件名在后
+        m = re.match(r"\s*([0-9a-fA-F]{64})\s+\*?(\S.*)$", line)
+        if m and name and name in m.group(2):
+            return m.group(1).lower()
         if name and name in line:
-            m = SHA256_RE.search(line)
-            if m:
-                return m.group(1).lower()
+            for follow in lines[i:i + 4]:
+                m = SHA256_RE.search(follow)
+                if m:
+                    return m.group(1).lower()
     return ""
+
+
+def classify_tier(changed_paths):
+    """按变更文件清单分级：全在 TierA 范围才热升级，否则 TierB。"""
+    changed = [str(x).replace("\\", "/") for x in changed_paths or []]
+    if not changed:
+        return "A"
+    for path in changed:
+        if path in TIER_A_FILES:
+            continue
+        if any(path.startswith(pfx) for pfx in TIER_A_PREFIXES):
+            continue
+        return "B"
+    return "A"
+
+
+def diff_against_current(zip_path, root):
+    """暂存包与当前软件文件夹逐文件哈希对比，返回变更路径清单。
+
+    只比程序文件（跳过 data/knowledge）；新增/删除/内容变化都算。
+    """
+    root = Path(root)
+    changed = []
+    with zipfile.ZipFile(zip_path) as z:
+        entries = {}
+        for info in z.infolist():
+            name = info.filename.replace("\\", "/")
+            parts = [x for x in name.split("/") if x not in ("", ".")]
+            if len(parts) < 2 or name.endswith("/"):
+                continue
+            rel = "/".join(parts[1:])  # 去掉顶层包目录
+            if rel.split("/")[0].lower() in PRESERVE_DIRS:
+                continue
+            entries[rel] = info
+        for rel, info in entries.items():
+            current = root / rel
+            if not current.is_file():
+                changed.append(rel)
+                continue
+            if current.stat().st_size != info.file_size:
+                changed.append(rel)
+                continue
+            digest = hashlib.sha256()
+            with z.open(info) as fh:
+                for chunk in iter(lambda: fh.read(262144), b""):
+                    digest.update(chunk)
+            if digest.hexdigest() != hashlib.sha256(
+                    current.read_bytes()).hexdigest():
+                changed.append(rel)
+    return sorted(changed)
+
+
+def update_stats(root=None):
+    """更新成功率统计（启动器与后端共写 update-stats.json）。"""
+    root = Path(root) if root else software_root()
+    path = root / "update-stats.json"
+    stats = {"attempts": 0, "successes": 0, "failures": 0,
+             "hot_successes": 0, "last_version": "", "last_at": "",
+             "last_result": ""}
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                stats.update({k: data.get(k, v)
+                              for k, v in stats.items()})
+        except (OSError, ValueError):
+            pass
+    total = int(stats["successes"]) + int(stats["failures"])
+    stats["success_rate"] = (round(stats["successes"] * 100 / total)
+                             if total else None)
+    stats["success_rate_label"] = (
+        f"历史更新成功率 {stats['success_rate']}%"
+        f"（成功 {stats['successes']} 次 / 失败 {stats['failures']} 次）"
+        if total else "暂无更新记录")
+    return stats
+
+
+def record_update_stat(root, ok, version="", hot=False):
+    root = Path(root)
+    stats = update_stats(root)
+    stats["attempts"] = int(stats["attempts"]) + 1
+    stats["successes" if ok else "failures"] = int(
+        stats["successes" if ok else "failures"]) + 1
+    if ok and hot:
+        stats["hot_successes"] = int(stats["hot_successes"]) + 1
+    stats["last_version"] = version
+    stats["last_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    stats["last_result"] = "ok" if ok else "failed"
+    for key in ("success_rate", "success_rate_label"):
+        stats.pop(key, None)
+    tmp = root / ".update-stats.json.tmp"
+    tmp.write_text(json.dumps(stats, ensure_ascii=False),
+                   encoding="utf-8")
+    tmp.replace(root / "update-stats.json")
+    return update_stats(root)
 
 
 def select_asset(release):
@@ -235,6 +377,16 @@ def check_update(data_root, opener=None):
         raise ValidationError(f"Release 标签不是版本号格式：{tag or '（空）'}")
     asset = select_asset(release)
     checksum = _asset_checksum(release, asset) if asset else ""
+    # 版本一致校验：资产名带版本号时必须与标签一致，防传错包
+    asset_version_mismatch = ""
+    if asset:
+        vm = re.search(r"v(\d+\.\d+\.\d+)",
+                       str(asset.get("name") or ""))
+        if vm and parse_version(vm.group(1)) != latest:
+            asset_version_mismatch = (
+                f"更新包文件名版本 v{vm.group(1)} 与 Release 标签 "
+                f"{tag} 不一致，已拒绝自动安装，请核对发布资产")
+            checksum = ""
     result = {
         "current_version": VERSION_LABEL,
         "latest_version": "v" + ".".join(str(x) for x in latest),
@@ -246,10 +398,11 @@ def check_update(data_root, opener=None):
         "asset_size": (asset or {}).get("size") or 0,
         "sha256": checksum,
         "can_install": bool(asset and checksum),
-        "install_blocker": "" if asset and checksum else (
+        "install_blocker": asset_version_mismatch or (
+            "" if asset and checksum else (
             "Release 里没有便携版 zip" if not asset else
             "Release 未提供 SHA256 校验值，为安全拒绝自动安装；"
-            "请在 Release 说明中写明便携包的 SHA256"),
+            "请在 Release 说明中写明便携包的 SHA256")),
     }
     # 缓存检查结果供 install 使用（不含 Token）
     cache = Path(data_root) / "update_check.json"
@@ -288,6 +441,7 @@ def status(data_root):
             except (OSError, ValueError):
                 out[key] = {"error": "文件损坏"}
     out["root"] = str(root)
+    out["stats"] = update_stats(root)
     out["summary"] = _status_summary(out)
     cache = Path(data_root) / "update_check.json"
     if cache.is_file():
@@ -304,7 +458,13 @@ def _status_summary(out):
     """更新状态白话汇总（界面横幅/设置区共用）。"""
     pending, result = out.get("pending"), out.get("last_result") or {}
     if pending:
-        msg = f"新版 {pending.get('version','')} 已准备好，重启自动更新"
+        if pending.get("tier") == "A":
+            msg = (f"新版 {pending.get('version','')} 已准备好，"
+                   "可不关窗口热升级")
+        else:
+            msg = (f"新版 {pending.get('version','')} 已准备好，"
+                   "含桌面程序变更，重开一次自动更新"
+                   "（之后小更新可热升级）")
         if pending.get("attempts"):
             msg += f"（已重试 {pending['attempts']} 次）"
         if result.get("message") and not result.get("ok"):
@@ -376,6 +536,12 @@ def install_update(data_root, confirm=False, opener=None, root=None):
                 f"SHA256 校验失败（期望 {checked['sha256'][:16]}…，"
                 f"实际 {digest[:16]}…），已拒绝安装")
         tmp.replace(dest)
+        # 清单分级：与当前程序对比变更范围，决定热升级还是重开
+        try:
+            changed = diff_against_current(dest, root)
+        except Exception:  # noqa: BLE001 对比失败保守按 TierB 重开
+            changed = ["<diff-failed>"]
+        tier = classify_tier(changed)
         manifest = {
             "version": checked["latest_version"],
             "zip": f".update/{dest.name}",
@@ -384,6 +550,10 @@ def install_update(data_root, confirm=False, opener=None, root=None):
             "staged_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "preserve": sorted(PRESERVE_DIRS),
             "attempts": 0, "last_error": "",
+            "tier": tier,
+            "changed_files": changed[:200],
+            "changed_count": len(changed),
+            "hot_upgrade": tier == "A",
         }
         (root / "update-pending.json").write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2),
@@ -393,12 +563,24 @@ def install_update(data_root, confirm=False, opener=None, root=None):
         _set_job(status="failed", stage="更新失败", percent=0,
                  message="", error=str(e))
         raise
+    tier = manifest.get("tier", "B")
+    if tier == "A":
+        message = (f"新版 {checked['latest_version']} 已准备好："
+                   "只改程序代码与界面，可不关窗口热升级，"
+                   "点横幅「立即热升级」，界面会自动刷新；"
+                   "data 与 knowledge 原样保留。")
+        status_name = "hot_ready"
+    else:
+        message = (f"新版 {checked['latest_version']} 已准备好："
+                   "含桌面程序/运行时变更，需要重开一次完成更新"
+                   "（之后同类小更新可热升级不关窗口）；"
+                   "点横幅右侧「立即重启更新」，或下次启动自动"
+                   "完成；data 与 knowledge 原样保留，不用重新吸收。")
+        status_name = "restart_required"
     return _set_job(
-        status="restart_required", stage="准备完成", percent=100,
+        status=status_name, stage="准备完成", percent=100,
         version=checked["latest_version"], error="",
-        message=f"新版 {checked['latest_version']} 已准备好，"
-                "点横幅右侧「立即重启更新」，或下次启动自动完成；"
-                "data 与 knowledge 原样保留，不用重新吸收。")
+        tier=tier, message=message)
 
 
 def install_update_async(data_root, confirm=False):
@@ -543,12 +725,69 @@ def request_restart(data_root, root=None):
                        "如 10 秒内窗口未自动重开，请关闭窗口再重新打开。"}
 
 
+def request_hot_upgrade(data_root, root=None):
+    """TierA 热升级：写热升级请求，启动器只重启后端不关窗口。
+
+    旧启动器（v1.6.7 及以前）不认此请求——但 TierA 只在新版
+    启动器装好后才可能出现（v1.7.0 本身是 TierB 先重开一次），
+    界面文案已如实说明。超时未生效时前端提示改走重启更新。
+    """
+    root_path = Path(root) if root else software_root()
+    pending_path = root_path / "update-pending.json"
+    if not pending_path.is_file():
+        raise ValidationError("还没有准备好的新版，不用升级")
+    try:
+        pending = json.loads(pending_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise ValidationError("更新清单损坏，请点检查更新重新下载") from None
+    if pending.get("tier") != "A":
+        raise ValidationError(
+            "这一版含桌面程序/运行时变更，不能热升级，"
+            "请点「立即重启更新」重开一次完成")
+    req = {"version": pending.get("version", ""), "tier": "A",
+           "requested_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+           "requested_epoch": int(time.time())}
+    target = root_path / "update-hot-request.json"
+    tmp = target.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(req, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(target)
+    return {"ok": True, "version": req["version"], "tier": "A",
+            "message": "正在热升级：窗口不关，后端重启后界面自动"
+                       "刷新，data 与 knowledge 原样保留。"}
+
+
 def safe_extract(zip_path, dest):
     """安全解压：拒绝绝对路径/越界/符号链接条目。返回顶层目录。"""
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zip_path) as z:
-        for info in z.infolist():
+        infos = z.infolist()
+        if len(infos) > MAX_ZIP_ENTRIES:
+            raise ValidationError(
+                f"更新包条目过多（{len(infos)}），已拒绝解压")
+        total_uncompressed = sum(i.file_size for i in infos)
+        if total_uncompressed > MAX_ZIP_UNCOMPRESSED:
+            raise ValidationError("更新包解压后过大，已拒绝解压（防 zip 炸弹）")
+        seen_lower = {}
+        for info in infos:
+            if info.file_size > MAX_ZIP_SINGLE_FILE:
+                raise ValidationError(
+                    f"更新包单文件过大：{info.filename}，已拒绝")
+            if info.compress_size and info.file_size / max(
+                    info.compress_size, 1) > MAX_ZIP_RATIO \
+                    and info.file_size > 10 * 1024 * 1024:
+                raise ValidationError(
+                    f"更新包压缩比异常：{info.filename}，已拒绝（防 zip 炸弹）")
+            # 大小写保留：Windows 文件系统不区分大小写，包内两个
+            # 仅大小写不同的路径会互相覆盖，必须拒绝而非静默丢文件
+            lower = info.filename.replace("\\", "/").lower()
+            if lower in seen_lower and seen_lower[lower] != info.filename:
+                raise ValidationError(
+                    "更新包含仅大小写不同的路径"
+                    f"（{seen_lower[lower]} / {info.filename}），"
+                    "在 Windows 上会互相覆盖，已拒绝")
+            seen_lower[lower] = info.filename
+        for info in infos:
             name = info.filename.replace("\\", "/")
             parts = [p for p in name.split("/") if p not in ("", ".")]
             if name.startswith("/") or ".." in parts:
@@ -615,7 +854,7 @@ def apply_package(zip_path, target_root, backup_root=None,
         raise
     names = {"智能办公室Agent.exe", "_internal", "使用说明.txt"}
     names |= {p.name for p in src.iterdir()
-              if p.name not in PRESERVE_DIRS
+              if p.name.lower() not in PRESERVE_DIRS
               and not p.name.startswith(".update")}
     moved = []
     try:

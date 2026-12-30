@@ -69,3 +69,13 @@ cd vendor/deer-flow && git checkout bb78b6d65010565d93c09bc05d86e3e5fdd68116
 ## v1.6.7 upgrade 探查硬截止
 
 探查 5 秒超时延期打开界面；一键修复真正清锁；压缩包带版本号。
+
+
+## v1.7.0 热升级分级
+更新下载校验后与当前程序逐文件哈希对比：只改 `_internal/app`、
+`_internal/static`、`_internal/docs`、`_internal/run.py`、README、
+THIRD_PARTY_NOTICES、使用说明为 TierA，可点横幅「不关窗口热升级」
+（停后端→换文件→重启后端→界面自动刷新，失败回滚）；含 exe/
+运行时/vendor 变更为 TierB，需重开一次。v1.6.7→v1.7.0 本身含
+桌面程序变更，需重启一次，之后小更新可热升级。重试 5 次仍失败
+会隔离更新清单、旧版正常打开，在软件里点检查更新重新下载即可。

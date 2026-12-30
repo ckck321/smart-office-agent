@@ -221,6 +221,14 @@ def trigger_pack_installs(store, line_id, selections):
                            f"重型软件不自动下载，请到官方下载："
                            f"{pack['source_url']}（{pack['size']}）",
                            license_=pack["license"])
+        elif any(k in str(pack.get("license") or "").upper()
+                 for k in ("AGPL", "GPL")):
+            # AGPL/GPL 类绝不自动安装：许可证义务须用户确认后手动装
+            job = _new_job("pack", pack["id"], pack["name"], line_id, role,
+                           "needs_confirm",
+                           f"许可证 {pack['license']} 含开源传染性义务，"
+                           "不自动安装；确认义务后到能力包库手动安装",
+                           license_=pack["license"])
         elif not pack.get("builtin", False):
             job = _new_job("pack", pack["id"], pack["name"], line_id, role,
                            "needs_confirm",
@@ -273,7 +281,9 @@ def recommend_mcp(text, roles=None):
             "risk_label": int_mod._RISK_LABEL.get(srv["risk_level"], ""),
             "license": srv["license"], "permissions": srv["permissions"],
             "reason": "业务描述命中「" + "、".join(hits[:3]) + "」",
-            "auto": srv["risk_level"] == "low",
+            "auto": srv["risk_level"] == "low" and not any(
+                k in str(srv.get("license") or "").upper()
+                for k in ("AGPL", "GPL")),
             "server": srv})
     return out
 
@@ -393,6 +403,11 @@ def run_job(root, job_id):
         result = {"ok": False, "status": "failed",
                   "message": f"自动安装异常：{type(e).__name__}: {e}"}
     ok = bool(result.get("ok"))
+    if ok and job["kind"] == "mcp" and result.get("probe_ok") is False:
+        # 装上了但握手失败不算可用：如实标失败可重试，不假装就绪
+        ok = False
+        result = {**result, "message": result.get("message", "")
+                  + "；连通测试未通过，未标记可用，请检查后重试"}
     fields = {"status": "installed" if ok else "failed",
               "message": result.get("message", "")}
     if not ok and job.get("manual_command"):
