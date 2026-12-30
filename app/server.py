@@ -2502,7 +2502,7 @@ def make_handler(app):
             if seg == ["api", "knowledge", "scan", "control"] \
                     and method == "POST":
                 return 200, knowledge_mod.control_scan(
-                    str((body or {}).get("action") or ""))
+                    str((body or {}).get("action") or ""), store.root)
             if seg == ["api", "knowledge", "scan-all"] \
                     and method == "POST":
                 return 200, knowledge_mod.scan_all_async(
