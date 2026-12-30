@@ -356,7 +356,7 @@ def install_update(data_root, confirm=False, opener=None, root=None):
         status="restart_required", stage="准备完成", percent=100,
         version=checked["latest_version"], error="",
         message=f"新版 {checked['latest_version']} 已准备好，"
-                "点顶部「立即重启更新」，或下次启动自动完成；"
+                "点横幅右侧「立即重启更新」，或下次启动自动完成；"
                 "data 与 knowledge 原样保留，不用重新吸收。")
 
 
