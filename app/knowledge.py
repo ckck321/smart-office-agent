@@ -26,6 +26,8 @@ import os
 import re
 import shutil
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -55,6 +57,17 @@ SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv",
              "lib64", "opt", "boot", "lost+found"}
 CHUNK_CHARS = 900
 CHUNK_OVERLAP = 120
+# 单文件看门狗：吸收按小文件优先，文档尾部往往剩下最大/最难解析的
+# 文件；没有超时时一个文件就能让进度停住、暂停也等不到生效。
+# 小文本走线程准备（超时放弃线程），大文件与 Office/PDF 走子进程
+# 准备（超时直接杀进程），主线程只负责入库，卡死文件记失败跳过。
+FILE_TIMEOUT_BASE_SECONDS = 20.0
+FILE_TIMEOUT_PER_MB_SECONDS = 2.0
+FILE_TIMEOUT_MAX_SECONDS = 120.0
+SUBPROCESS_MIN_BYTES = 4 * 1024 * 1024
+MAX_EXTRACT_CHARS = 900_000
+MAX_OFFICE_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
+MAX_PDF_PAGES = 1000
 # 智能排除（默认开，可关）：开发 SDK、依赖、缓存与构建产物通常
 # 是几万个系统资源小文件，吸收价值低且拖慢全盘扫描数十倍。
 SMART_SKIP_DIRS = {
@@ -89,7 +102,11 @@ _scan_state = {"running": False, "paused": False, "cancelled": False,
                "smart_excluded_dirs": 0, "smart_excluded_examples": [],
                "documents_total": 0, "images_total": 0,
                "documents_done": 0, "images_done": 0,
-               "pending_ocr": 0, "resumed": False}
+               "pending_ocr": 0, "resumed": False,
+               "current_elapsed_seconds": 0, "current_timeout_seconds": None,
+               "heartbeat_at": "", "heartbeat_age_seconds": None,
+               "last_progress_at": "", "watchdog_status": "",
+               "timed_out": 0, "last_timeout_file": "", "stalled": False}
 _scan_control = {"pause": threading.Event(), "cancel": threading.Event()}
 _scan_thread = None
 _scheduler_thread = None
@@ -157,8 +174,29 @@ def _get_absorb_settings(data_root):
             "「本地 OCR（RapidOCR）」后补识别，不阻塞吸收"}
 
 
+def _heartbeat(status=""):
+    now = time.time()
+    _scan_state["_heartbeat_ts"] = now
+    _scan_state["heartbeat_at"] = _now()
+    if status:
+        _scan_state["watchdog_status"] = status
+
+
 def _scan_snapshot():
     st = dict(_scan_state)
+    now = time.time()
+    if st.get("_current_started_ts"):
+        st["current_elapsed_seconds"] = round(
+            max(0.0, now - st["_current_started_ts"]), 1)
+    if st.get("_heartbeat_ts"):
+        st["heartbeat_age_seconds"] = round(
+            max(0.0, now - st["_heartbeat_ts"]), 1)
+    timeout = st.get("current_timeout_seconds")
+    st["stalled"] = bool(
+        st.get("running") and not st.get("paused") and (
+            (st.get("heartbeat_age_seconds") or 0) > 15
+            or (timeout and st.get("current_elapsed_seconds", 0)
+                > timeout + 5)))
     if st.get("running") and st.get("_started_ts"):
         paused_for = st.get("_paused_total", 0.0)
         if st.get("paused") and st.get("_pause_started_ts"):
@@ -196,25 +234,55 @@ def _scan_snapshot():
     return st
 
 
-def control_scan(action):
-    """暂停/继续/取消正在进行的吸收。"""
+def control_scan(action, data_root=None):
+    """暂停/继续/取消正在进行的吸收。
+
+    暂停在单文件准备期间也立即生效（等待循环轮询暂停标记）；
+    继续时若吸收线程已不在（卡死后重启/线程结束），按持久化的
+    未完成任务重新续吸，已吸收增量跳过不重复。"""
     if action == "pause":
         _scan_control["pause"].set()
         _scan_state.update(paused=True, status="paused",
                            _pause_started_ts=time.time())
+        _heartbeat("已暂停：当前文件准备完成后停住，点继续恢复")
+        if data_root is not None:
+            _persist_scan_job(data_root, status="paused")
     elif action == "resume":
         _scan_control["pause"].clear()
+        _scan_control["cancel"].clear()
         if _scan_state.get("_pause_started_ts"):
             _scan_state["_paused_total"] = (
                 _scan_state.get("_paused_total", 0.0)
                 + time.time() - _scan_state["_pause_started_ts"])
             _scan_state["_pause_started_ts"] = None
+        thread_alive = bool(_scan_thread and _scan_thread.is_alive())
+        if not _scan_state.get("running") or not thread_alive:
+            _scan_state.update(running=False, paused=False)
+            if data_root is not None:
+                job = _load_scan_job(data_root) or {}
+                source_id = (_scan_state.get("source_id")
+                             or job.get("source_id") or "")
+                if source_id:
+                    result = scan_source_async(
+                        data_root, source_id, mode="resume")
+                    if result.get("started"):
+                        _scan_state["resumed"] = True
+                        _heartbeat("已继续：增量续吸，已吸收不重复")
+                        return {"ok": True, "resumed": True,
+                                "message": "已继续吸收（不重复）",
+                                "scan": _scan_snapshot()}
+            _scan_state.update(paused=False, status="idle")
+            return {"ok": True, "resumed": False,
+                    "message": "当前没有可继续的吸收任务",
+                    "scan": _scan_snapshot()}
         _scan_state.update(paused=False, status="running")
+        _heartbeat("已继续吸收")
     elif action == "cancel":
         _scan_control["cancel"].set()
         _scan_control["pause"].clear()
         _scan_state.update(paused=False, cancelled=True,
                            status="cancelling")
+        _heartbeat("正在取消：当前文件将被放弃")
     else:
         raise ValidationError("action 只能是 pause/resume/cancel")
     return {"ok": True, "scan": _scan_snapshot()}
@@ -776,6 +844,11 @@ def _extract_office(ext, data):
             targets = [n for n in names if n == "xl/sharedStrings.xml"] + \
                       sorted(n for n in names
                              if re.match(r"xl/worksheets/sheet\d+\.xml$", n))
+        infos = {i.filename: i for i in z.infolist()}
+        total = sum(infos[n].file_size for n in targets if n in infos)
+        if total > MAX_OFFICE_UNCOMPRESSED_BYTES:
+            raise ValidationError(
+                "Office 文件解压后内容过大，已跳过（防卡死）")
         return "\n".join(_xml_text(z.read(n)) for n in targets)
 
 
@@ -783,7 +856,8 @@ def _extract_pdf(data):
     try:
         from pypdf import PdfReader  # 可选依赖，装了就用
         reader = PdfReader(io.BytesIO(data))
-        return "\n".join((p.extract_text() or "") for p in reader.pages)
+        return "\n".join((p.extract_text() or "")
+                         for p in reader.pages[:MAX_PDF_PAGES])
     except ImportError:
         pass
     # 内置兜底：解压 FlateDecode 流，取 Tj/TJ 文本算子
@@ -818,25 +892,37 @@ def _extract_image(path):
     return "\n".join(r[1] for r in result), ""
 
 
+def _cap_extracted(text, note=""):
+    text = text or ""
+    if len(text) <= MAX_EXTRACT_CHARS:
+        return text, note
+    extra = (f"文本过长，已索引前 {MAX_EXTRACT_CHARS} 字，"
+             "原文件完整保存")
+    return text[:MAX_EXTRACT_CHARS], (
+        f"{note}；{extra}" if note else extra)
+
+
 def extract_text(name, data, stored_path=None):
     ext = Path(name).suffix.lower()
     if ext in TEXT_EXTS:
         for enc in ("utf-8", "gb18030"):
             try:
-                return data.decode(enc), ""
+                return _cap_extracted(data.decode(enc))
             except UnicodeDecodeError:
                 continue
-        return data.decode("utf-8", errors="ignore"), ""
+        return _cap_extracted(data.decode("utf-8", errors="ignore"))
     if ext in OFFICE_EXTS:
-        return _extract_office(ext, data), ""
+        return _cap_extracted(_extract_office(ext, data))
     if ext == ".pdf":
         text = _extract_pdf(data)
-        return text, ("" if text.strip()
-                      else "PDF 未提取到文本（可能是扫描件，需 OCR）")
+        return _cap_extracted(
+            text, "" if text.strip()
+            else "PDF 未提取到文本（可能是扫描件，需 OCR）")
     if ext in IMAGE_EXTS:
         if stored_path is None:
             return "", "图片待 OCR"
-        return _extract_image(stored_path)
+        text, note = _extract_image(stored_path)
+        return _cap_extracted(text, note)
     raise ValidationError(f"知识库不支持的文件类型「{ext or '无扩展名'}」")
 
 
@@ -857,7 +943,7 @@ def _index_doc(conn, doc_id, text):
 def import_bytes(data_root, filename, data, category="未分类", tags="",
                  sensitive=False, source_path="", origin="import",
                  mtime=0, defer_image=False, _conn=None, _root=None,
-                 _commit=True):
+                 _commit=True, _prepared=None):
     name = Path(str(filename or "")).name.strip()
     if not name:
         raise ValidationError("导入文件缺少文件名")
@@ -866,12 +952,14 @@ def import_bytes(data_root, filename, data, category="未分类", tags="",
         raise ValidationError(
             f"知识库不支持「{ext or '无扩展名'}」：支持 PDF/Word/Excel/"
             "PPT/txt/md/csv/json/图片")
-    if not data:
+    size = int((_prepared or {}).get("size") or len(data or b""))
+    if not size:
         raise ValidationError("导入文件为空")
-    if len(data) > MAX_FILE_BYTES:
+    if size > MAX_FILE_BYTES:
         raise PayloadTooLargeError(
-            f"文件过大（{len(data)//1024//1024}MB），单文件上限 50MB")
-    sha = hashlib.sha256(data).hexdigest()
+            f"文件过大（{size//1024//1024}MB），单文件上限 50MB")
+    sha = (_prepared or {}).get("sha256") or \
+        hashlib.sha256(data).hexdigest()
     with _lock:
         own_conn = _conn is None
         conn, root = (_db(data_root) if own_conn
@@ -881,15 +969,30 @@ def import_bytes(data_root, filename, data, category="未分类", tags="",
                 "SELECT id,title FROM docs WHERE sha256=? AND "
                 "status!='missing'", (sha,)).fetchone()
             if dup:
+                temp_path = (_prepared or {}).get("temp_path") or ""
+                if temp_path:
+                    Path(temp_path).unlink(missing_ok=True)
                 return {"ok": True, "duplicate": True, "id": dup["id"],
                         "title": dup["title"],
                         "message": f"已在知识库中（{dup['title']}），跳过重复导入"}
             stored = f"{sha[:16]}{ext}"
             stored_path = root / "files" / stored
+            temp_path = (_prepared or {}).get("temp_path") or ""
             if not stored_path.exists():
-                stored_path.write_bytes(data)
+                if temp_path and Path(temp_path).is_file():
+                    shutil.move(temp_path, stored_path)
+                else:
+                    stored_path.write_bytes(data)
+            elif temp_path:
+                Path(temp_path).unlink(missing_ok=True)
             kind = "image" if ext in IMAGE_EXTS else "document"
-            if defer_image and kind == "image":
+            if _prepared is not None:
+                text = _prepared.get("text") or ""
+                note = _prepared.get("note") or ""
+                thumb_name = _prepared.get("thumb_name") or ""
+                status = _prepared.get("status") or (
+                    "indexed" if text.strip() else "no_text")
+            elif defer_image and kind == "image":
                 # 批量吸收：先快速入库，OCR/缩略图延后，不阻塞进度。
                 # 文件名/分类/标签先建索引，可立即检索。
                 text = " ".join(x for x in (
@@ -910,7 +1013,7 @@ def import_bytes(data_root, filename, data, category="未分类", tags="",
                 "kind) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (doc_id, Path(name).stem, name, source_path, stored,
                  (category or "未分类")[:60], (tags or "")[:200],
-                 1 if sensitive else 0, sha, len(data), mtime or time.time(),
+                 1 if sensitive else 0, sha, size, mtime or time.time(),
                  status, note, origin, _now(), _now(), thumb_name,
                  kind))
             _index_doc(conn, doc_id, text)
@@ -1302,6 +1405,151 @@ def resume_incomplete_scan(data_root):
     return result
 
 
+class _ScanCancelled(Exception):
+    pass
+
+
+class _FileTimeout(TimeoutError):
+    pass
+
+
+def _file_timeout_seconds(size):
+    override = os.environ.get("MLA_KB_FILE_TIMEOUT_SECONDS")
+    if override:
+        try:
+            return max(0.05, float(override))
+        except ValueError:
+            pass
+    return min(FILE_TIMEOUT_MAX_SECONDS,
+               FILE_TIMEOUT_BASE_SECONDS
+               + size / 1024 / 1024 * FILE_TIMEOUT_PER_MB_SECONDS)
+
+
+def _prepare_file_local(path, category, tags, source_path):
+    data = Path(path).read_bytes()
+    if not data:
+        raise ValidationError("文件为空")
+    if len(data) > MAX_FILE_BYTES:
+        raise ValidationError("超过 50MB 上限，已跳过")
+    sha = hashlib.sha256(data).hexdigest()
+    ext = Path(path).suffix.lower()
+    if ext in IMAGE_EXTS:
+        text = " ".join(x for x in (
+            Path(path).stem, category or "", tags or "",
+            source_path) if x)
+        return {"sha256": sha, "size": len(data), "data": data,
+                "text": text,
+                "note": "图片已快速入库，OCR 与缩略图延后补处理",
+                "status": "pending_ocr", "thumb_name": ""}
+    text, note = extract_text(Path(path).name, data)
+    return {"sha256": sha, "size": len(data), "data": data,
+            "text": text, "note": note,
+            "status": "indexed" if text.strip() else "no_text",
+            "thumb_name": ""}
+
+
+def _watchdog_wait(deadline, timeout, path):
+    """等待期间更新心跳；暂停延长时限，取消立即放弃当前文件。"""
+    while True:
+        if _scan_control["cancel"].is_set():
+            raise _ScanCancelled()
+        now = time.time()
+        if _scan_control["pause"].is_set():
+            _scan_state.update(paused=True, status="paused")
+            _heartbeat("已暂停：点「继续」恢复吸收")
+            time.sleep(0.2)
+            deadline += 0.2
+            continue
+        if _scan_state.get("paused"):
+            _scan_state.update(paused=False, status="running")
+        elapsed = _scan_snapshot()["current_elapsed_seconds"]
+        _heartbeat(
+            f"看门狗守护中：当前文件已处理 {elapsed:.0f} 秒，"
+            f"超过 {timeout:.0f} 秒自动跳过")
+        if now >= deadline:
+            raise _FileTimeout(
+                f"单文件处理超时（>{timeout:.0f} 秒），已自动跳过："
+                f"{Path(path).name}")
+        return deadline
+
+
+def _prepare_scan_file(path, size, root, category, tags, source_path):
+    """隔离准备单文件，超时跳过，绝不让一个文件卡住整个吸收。"""
+    timeout = _file_timeout_seconds(size)
+    _scan_state.update(current=str(path),
+                       current_timeout_seconds=round(timeout, 1),
+                       _current_started_ts=time.time())
+    _heartbeat(f"正在处理当前文件，超时上限 {timeout:.0f} 秒")
+    ext = Path(path).suffix.lower()
+    use_subprocess = (
+        ext in OFFICE_EXTS or ext == ".pdf"
+        or size >= SUBPROCESS_MIN_BYTES)
+    if not use_subprocess:
+        box = {}
+
+        def run():
+            try:
+                box["result"] = _prepare_file_local(
+                    path, category, tags, source_path)
+            except BaseException as e:  # noqa: BLE001 回主线程记录
+                box["error"] = e
+
+        worker = threading.Thread(target=run, daemon=True,
+                                  name="knowledge-file-prepare")
+        worker.start()
+        deadline = time.time() + timeout
+        while worker.is_alive():
+            deadline = _watchdog_wait(deadline, timeout, path)
+            worker.join(0.2)
+        if "error" in box:
+            raise box["error"]
+        return box["result"]
+
+    temp_path = (root / "files"
+                 / f".absorb-tmp-{uuid.uuid4().hex}{ext}")
+    env = dict(os.environ)
+    app_parent = str(Path(__file__).resolve().parent.parent)
+    env["PYTHONPATH"] = app_parent + (
+        os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    kwargs = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(
+            subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "app.knowledge_file_worker",
+         str(path), str(temp_path), category or "", tags or "",
+         source_path or ""],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        encoding="utf-8", errors="replace", env=env, **kwargs)
+    deadline = time.time() + timeout
+    try:
+        while proc.poll() is None:
+            deadline = _watchdog_wait(deadline, timeout, path)
+            time.sleep(0.1)
+        proc.communicate(timeout=5)
+    except BaseException:
+        proc.kill()
+        try:
+            proc.communicate(timeout=5)
+        except Exception:  # noqa: BLE001
+            pass
+        temp_path.unlink(missing_ok=True)
+        Path(str(temp_path) + ".json").unlink(missing_ok=True)
+        raise
+    result_path = Path(str(temp_path) + ".json")
+    try:
+        result = json.loads(result_path.read_text(encoding="utf-8"))
+    except Exception as e:
+        temp_path.unlink(missing_ok=True)
+        raise ValidationError("文件解析进程无有效结果，已跳过") from e
+    finally:
+        result_path.unlink(missing_ok=True)
+    if result.get("error"):
+        temp_path.unlink(missing_ok=True)
+        raise ValidationError(result["error"])
+    return result
+
+
 def scan_source(data_root, source_id, mode="manual"):
     """增量吸收一个授权范围（同步执行，进度写 _scan_state）。
 
@@ -1339,6 +1587,13 @@ def scan_source(data_root, source_id, mode="manual"):
                        smart_excluded_examples=[], documents_total=0,
                        images_total=0, documents_done=0, images_done=0,
                        pending_ocr=0, resumed=(mode == "resume"),
+                       current_elapsed_seconds=0,
+                       current_timeout_seconds=None, heartbeat_at=_now(),
+                       heartbeat_age_seconds=0, last_progress_at="",
+                       watchdog_status="正在统计文件", timed_out=0,
+                       last_timeout_file="", stalled=False,
+                       _heartbeat_ts=time.time(),
+                       _current_started_ts=None,
                        _started_ts=time.time(), _paused_total=0.0,
                        _pause_started_ts=None, _doc_timed=0,
                        _img_timed=0, _doc_seconds=0.0, _img_seconds=0.0)
@@ -1366,7 +1621,8 @@ def scan_source(data_root, source_id, mode="manual"):
         smart_excluded_examples=stats.get(
             "smart_excluded_examples", []))
     _persist_scan_job(data_root, status="running")
-    added = updated = skipped = skipped_dup = pending_ocr = 0
+    added = updated = skipped = skipped_dup = pending_ocr = timed_out = 0
+    previous_is_image = None
     batch_conn, batch_root = _db(data_root)
     _last_batch_commit = time.time()
     seen_paths = set()
@@ -1379,6 +1635,7 @@ def scan_source(data_root, source_id, mode="manual"):
                     batch_conn.commit()
                     _persist_scan_job(data_root, status="paused", conn=batch_conn)
                 _scan_state.update(paused=True, status="paused")
+                _heartbeat("已暂停：点「继续」恢复吸收")
                 time.sleep(0.2)
             if _scan_control["cancel"].is_set():
                 cancelled = True
@@ -1387,11 +1644,23 @@ def scan_source(data_root, source_id, mode="manual"):
                                current=str(p))
             seen_paths.add(str(p))
             is_image = p.suffix.lower() in IMAGE_EXTS
+            if is_image and previous_is_image is False:
+                _scan_state.update(
+                    phase="images",
+                    phase_label="文档阶段完成，切换到图片快速入库"
+                                "（OCR 延后）")
+                _heartbeat("阶段切换：文档完成，开始图片快速入库")
+                batch_conn.commit()
+                _last_batch_commit = time.time()
+                _persist_scan_job(data_root, status="running",
+                                  conn=batch_conn)
+            previous_is_image = is_image
             _scan_state.update(
                 phase="images" if is_image else "documents",
                 phase_label="图片快速入库（OCR 延后）" if is_image
                 else "文档优先吸收")
             _file_started = time.time()
+            count_current = True
             try:
                 st = p.stat()
                 old = known.get(str(p))
@@ -1401,11 +1670,16 @@ def scan_source(data_root, source_id, mode="manual"):
                     continue
                 if st.st_size > MAX_FILE_BYTES:
                     raise ValidationError("超过 50MB 上限，已跳过")
-                data = p.read_bytes()
-                sha = hashlib.sha256(data).hexdigest()
+                prepared = _prepare_scan_file(
+                    p, st.st_size, batch_root, src["category"],
+                    src["tags"], str(p))
+                sha = prepared["sha256"]
                 if sha in known_hashes:
                     # 已吸收过（内容相同）不再搜集；同路径仅刷新 mtime
                     skipped_dup += 1
+                    if prepared.get("temp_path"):
+                        Path(prepared["temp_path"]).unlink(
+                            missing_ok=True)
                     if old and old["sha256"] == sha:
                         batch_conn.execute(
                             "UPDATE docs SET mtime=?,size=? WHERE id=?",
@@ -1420,12 +1694,15 @@ def scan_source(data_root, source_id, mode="manual"):
                     batch_conn.execute(
                         "DELETE FROM docs WHERE id=?", (old["id"],))
                     known_hashes.discard(old["sha256"])
+                _heartbeat("当前文件解析完成，正在入库")
                 result = import_bytes(
-                    data_root, p.name, data, category=src["category"],
+                    data_root, p.name, prepared.get("data") or b"",
+                    category=src["category"],
                     tags=src["tags"], sensitive=bool(src["sensitive"]),
                     source_path=str(p), origin="watch",
                     mtime=st.st_mtime, defer_image=True,
-                    _conn=batch_conn, _root=batch_root, _commit=False)
+                    _conn=batch_conn, _root=batch_root, _commit=False,
+                    _prepared=prepared)
                 if result.get("duplicate"):
                     skipped_dup += 1
                 else:
@@ -1436,26 +1713,44 @@ def scan_source(data_root, source_id, mode="manual"):
                         updated += 1
                     else:
                         added += 1
+            except _ScanCancelled:
+                cancelled = True
+                count_current = False
+                _heartbeat("已取消吸收，当前文件已放弃")
+                break
+            except _FileTimeout as e:
+                timed_out += 1
+                _scan_state["failures"].append(
+                    {"file": str(p), "error": str(e)[:200],
+                     "timeout": True})
+                _scan_state.update(last_timeout_file=str(p))
+                _heartbeat(f"看门狗已跳过卡死文件：{p.name}，继续吸收")
             except Exception as e:  # noqa: BLE001 单文件失败不中断
                 _scan_state["failures"].append(
                     {"file": str(p), "error": str(e)[:200]})
             finally:
-                _scan_state["done"] += 1
-                _scan_state["scanned"] = _scan_state["done"]
                 took = max(0.0, time.time() - _file_started)
-                if is_image:
-                    _scan_state["images_done"] += 1
-                    _scan_state["_img_timed"] += 1
-                    _scan_state["_img_seconds"] += took
-                else:
-                    _scan_state["documents_done"] += 1
-                    _scan_state["_doc_timed"] += 1
-                    _scan_state["_doc_seconds"] += took
-                _scan_state.update(added=added, updated=updated,
-                                   skipped=skipped,
-                                   skipped_duplicate=skipped_dup,
-                                   pending_ocr=pending_ocr,
-                                   failed=len(_scan_state["failures"]))
+                if count_current:
+                    _scan_state["done"] += 1
+                    _scan_state["scanned"] = _scan_state["done"]
+                    if is_image:
+                        _scan_state["images_done"] += 1
+                        _scan_state["_img_timed"] += 1
+                        _scan_state["_img_seconds"] += took
+                    else:
+                        _scan_state["documents_done"] += 1
+                        _scan_state["_doc_timed"] += 1
+                        _scan_state["_doc_seconds"] += took
+                    _scan_state["last_progress_at"] = _now()
+                    _heartbeat("吸收进行中")
+                _scan_state.update(
+                    added=added, updated=updated,
+                    skipped=skipped,
+                    skipped_duplicate=skipped_dup,
+                    pending_ocr=pending_ocr, timed_out=timed_out,
+                    current_elapsed_seconds=round(took, 1),
+                    _current_started_ts=None,
+                    failed=len(_scan_state["failures"]))
                 snap = _scan_snapshot()
                 _scan_state.update(percent=snap["percent"],
                                    elapsed_seconds=snap["elapsed_seconds"],
@@ -1487,6 +1782,7 @@ def scan_source(data_root, source_id, mode="manual"):
                   f"重复跳过 {skipped_dup}、智能排除目录 "
                   f"{_scan_state.get('smart_excluded_dirs', 0)}、"
                   f"图片待 OCR {pending_ocr}、源文件已消失 {missing}、"
+                  f"超时跳过 {timed_out}、"
                   f"失败 {len(_scan_state['failures'])}"
                   + ("（已取消）" if cancelled else ""))
         batch_conn.execute(
@@ -1497,7 +1793,7 @@ def scan_source(data_root, source_id, mode="manual"):
         return {"ok": True, "added": added, "updated": updated,
                 "skipped": skipped, "skipped_duplicate": skipped_dup,
                 "missing": missing, "cancelled": cancelled,
-                "pending_ocr": pending_ocr,
+                "pending_ocr": pending_ocr, "timed_out": timed_out,
                 "smart_excluded_dirs":
                     _scan_state.get("smart_excluded_dirs", 0),
                 "total": len(files),
@@ -1533,6 +1829,9 @@ def scan_source_async(data_root, source_id, mode="manual"):
         except Exception as e:  # noqa: BLE001
             _scan_state.update(running=False, status="failed",
                                result=str(e)[:200])
+    _scan_state.update(running=True, paused=False, status="counting",
+                       source_id=source_id, mode=mode)
+    _heartbeat("吸收任务已启动")
     _scan_thread = threading.Thread(target=run, daemon=True,
                                     name="knowledge-scan")
     _scan_thread.start()
@@ -1550,6 +1849,7 @@ def _scan_all(data_root, mode):
 
 
 def scan_all_async(data_root, force=False):
+    global _scan_thread
     """自动搜集入口：默认手动时直接返回不扫描；只有用户手动打开
     自动开关后（或 force 的手动立即吸收全部）才执行。"""
     settings = get_absorb_settings(data_root)
@@ -1566,8 +1866,14 @@ def scan_all_async(data_root, force=False):
             _scan_all(data_root, "manual" if force else "auto")
         except Exception:  # noqa: BLE001 后台吸收失败不影响主服务
             pass
-    threading.Thread(target=run, daemon=True,
-                     name="knowledge-scan-all").start()
+        finally:
+            if _scan_state.get("status") == "counting":
+                _scan_state.update(running=False, status="done")
+    _scan_state.update(running=True, paused=False, status="counting")
+    _heartbeat("吸收任务已启动")
+    _scan_thread = threading.Thread(
+        target=run, daemon=True, name="knowledge-scan-all")
+    _scan_thread.start()
     return {"ok": True, "started": True,
             "mode": "manual" if force else "auto",
             "message": "开始吸收全部授权范围"}
