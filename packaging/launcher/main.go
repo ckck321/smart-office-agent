@@ -355,33 +355,6 @@ func findAppWindow() uintptr {
 	return 0
 }
 
-// singleInstance 返回 false 表示已有实例在运行（并尝试聚焦其窗口）。
-// v1.6.0：更新重启时旧实例可能还没完全退出，等待最多 15 秒再判定，
-// 避免新进程因单实例直接退出、更新永远不执行。
-func singleInstance() bool {
-	name, _ := syscall.UTF16PtrFromString("MultiLineAgentDesktopShell")
-	deadline := time.Now().Add(15 * time.Second)
-	for {
-		createMutexW.Call(0, 1, uintptr(unsafe.Pointer(name)))
-		errCode, _, _ := getLastError.Call()
-		if errCode != 183 { // 非 ERROR_ALREADY_EXISTS
-			return true
-		}
-		if time.Now().After(deadline) {
-			break
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-	if hwnd := findAppWindow(); hwnd != 0 {
-		showWindow.Call(hwnd, 9) // SW_RESTORE
-		setForeground.Call(hwnd)
-	} else {
-		msgBox("智能办公室 Agent 已在运行。\n"+
-			"升级时请先关闭旧版窗口，再打开新版。", 0x40)
-	}
-	return false
-}
-
 // stopBackendForUpdate 更新替换前停旧后端：身份可确认才停；
 // 仍有本软件服务在跑且停不掉时返回错误，更新延期绝不硬搬文件。
 func stopBackendForUpdate() error {
@@ -603,7 +576,14 @@ func startBackend(internal, pythonw, runPy string) (*backend, error) {
 		candidates = append(candidates, p)
 	}
 	var lastErr error
+	attempts := 0
+	exitedCount := 0
 	for _, port := range candidates {
+		// 后端起不来时不再逐端口重试数分钟无窗口：最多尝试 3 次，
+		// 后端连续退出 2 次判定为程序/数据问题，立即弹窗给日志。
+		if attempts >= 3 || exitedCount >= 2 {
+			break
+		}
 		if !portFree(port) {
 			logLine("端口 %d 被占用，尝试下一个", port)
 			continue
@@ -633,9 +613,17 @@ func startBackend(internal, pythonw, runPy string) (*backend, error) {
 			cmd.Stdout = logFile
 			cmd.Stderr = logFile
 		}
+		attempts++
 		if err := cmd.Start(); err != nil {
 			lastErr = err
+			exitedCount++
+			if logFile != nil {
+				logFile.Close()
+			}
 			continue
+		}
+		if logFile != nil {
+			logFile.Close() // 子进程已继承句柄，父进程关闭防泄漏
 		}
 		assignToJob(cmd.Process)
 		exited := make(chan error, 1)
@@ -657,7 +645,8 @@ func startBackend(internal, pythonw, runPy string) (*backend, error) {
 			}
 			select {
 			case err := <-exited:
-				lastErr = fmt.Errorf("服务退出：%v", err)
+				exitedCount++
+				lastErr = fmt.Errorf("服务退出：%v（详见日志尾部）", err)
 				deadline = time.Time{} // 跳出等待，换端口重试
 			default:
 				time.Sleep(300 * time.Millisecond)
@@ -696,12 +685,19 @@ func main() {
 			stop()
 			return
 		}
+		if arg == "--repair" || arg == "-repair" {
+			runRepairMode()
+			return
+		}
 	}
 	// v1.6.0：先拿单实例锁（等待旧实例退出）再自愈/更新，
 	// 旧窗口还开着时绝不替换程序文件。
 	if !singleInstance() {
 		return
 	}
+	logLine("启动 v%s 文件夹=%s 数据目录=%s 便携=%v", appVersion,
+		exeRoot, appDataDir(), portableMode())
+	cleanupStaleState()
 	prepareForUpdate = stopBackendForUpdate
 	if recoverInterruptedUpdate() {
 		return // 已恢复完整程序并拉起，当前进程退出
@@ -709,14 +705,11 @@ func main() {
 	if applyPendingUpdate() {
 		return // 已更新并启动新版，旧进程退出
 	}
-	// 清掉上次运行残留的重启请求，只认本次运行的请求；
-	// 必须在后端启动前清，避免误删用户刚点的请求。
-	_ = os.Remove(restartRequestPath())
 	initJob()
 
 	exe, err := os.Executable()
 	if err != nil {
-		msgBox("启动失败：无法定位软件目录。", 0x10)
+		startupFailure("无法定位软件目录")
 		return
 	}
 	root := filepath.Dir(exe)
@@ -725,17 +718,18 @@ func main() {
 	runPy := filepath.Join(internal, "run.py")
 	for _, p := range []string{pythonw, runPy} {
 		if _, err := os.Stat(p); err != nil {
-			msgBox("启动失败：软件文件不完整，缺少\n"+p+
-				"\n\n请完整解压新版压缩包，覆盖到当前软件文件夹（保留 data 与 knowledge，不要删除），不要在压缩包里直接双击。", 0x10)
+			startupFailure("软件文件不完整，缺少 " + p +
+				"。请完整解压新版覆盖当前文件夹（保留 data 与 knowledge），不要在压缩包里直接双击")
 			return
 		}
 	}
 	_ = os.MkdirAll(filepath.Join(appDataDir(), "logs"), 0o755)
 	logPath := filepath.Join(appDataDir(), "logs", "launcher.log")
 
+	_ = logPath
 	b, err := startBackend(internal, pythonw, runPy)
 	if err != nil {
-		msgBox(fmt.Sprintf("启动失败：%v\n\n请查看日志：\n%s", err, logPath), 0x10)
+		startupFailure(err.Error())
 		return
 	}
 	defer b.stop() // 关窗口/回退窗口关闭后停止后端；崩溃时 Job Object 兜底
