@@ -19,7 +19,7 @@
 ## 设置向导门禁（无降级模式）
 
 - GET /api/version → `{name, version, version_label, data_dir}`
-  （版本单一来源 `app/version.py`，当前 v1.5.6；界面侧栏底部、
+  （版本单一来源 `app/version.py`，当前 v1.5.7；界面侧栏底部、
   设置页「关于」与窗口标题均以此显示）。
 - GET /api/setup/status → `{ready, data_dir, version, app:{name, version,
   version_label, data_dir}, sandbox, theme, upgrade, checks: [{id, name, ok, detail, fix}]}`
@@ -288,6 +288,14 @@
   与切换记录；`{sensitive:true}` 只走主力。
 - 路由规则：按优先级尝试，额度耗尽（本地记账达上限）/429/402/401/403/
   5xx/超时自动切换下一家直至主力；敏感任务只走 allow_sensitive 条目。
+- v1.5.7 自动调配：POST /api/model-pool/entries/{id}/refresh-models
+  拉取 GET {base}/models 可用模型并缓存（失败如实报错保留旧缓存）；
+  POST .../entries/{id}/lock {locked_model} 手动锁定/解锁（空=解锁）；
+  settings 增 auto_dispatch（默认开）。调配按任务类型（简单/复杂/
+  代码/文档/视频）+ 成本/额度/限速启发式选模型，失败切换备用模型
+  与主力，敏感只主力硬规则不变；实际模型与理由记任务
+  model_dispatch、模型池 last_dispatch 与事件日志。test 可带
+  {category} 指定任务类型，返回 model/category_label/dispatch_reason。
 
 ## 能力包库（v1.2.0，v1.2.1 增视频制作分类）
 - GET /api/capabilities?q=&category= 目录（含安装状态与赋予记录）
