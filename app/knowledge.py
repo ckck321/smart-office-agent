@@ -611,7 +611,7 @@ def migrate_knowledge(data_root, backup_already=False, from_version=""):
             from_version=from_version, reason="knowledge-upgrade")
     index_action = "沿用已有索引，未重新吸收"
     try:
-        conn = _connect_db(db_path)
+        conn = _connect_db(db_path, timeout=30.0)
         try:
             _ensure_kb_schema(conn)
             counts = _kb_counts(conn)
