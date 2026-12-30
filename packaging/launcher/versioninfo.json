@@ -1,0 +1,40 @@
+{
+  "FixedFileInfo": {
+    "FileFlags": "00",
+    "FileFlagsMask": "3f",
+    "FileOS": "040004",
+    "FileSubType": "00",
+    "FileType": "01",
+    "FileVersion": {
+      "Build": 0,
+      "Major": 1,
+      "Minor": 5,
+      "Patch": 6
+    },
+    "ProductVersion": {
+      "Build": 0,
+      "Major": 1,
+      "Minor": 5,
+      "Patch": 6
+    }
+  },
+  "IconPath": "app.ico",
+  "ManifestPath": "",
+  "StringFileInfo": {
+    "Comments": "智能办公室 Agent Windows 桌面壳（WebView2 独立窗口）",
+    "CompanyName": "智能办公室 Agent",
+    "FileDescription": "智能办公室 Agent",
+    "FileVersion": "1.5.6",
+    "InternalName": "智能办公室Agent",
+    "LegalCopyright": "",
+    "OriginalFilename": "智能办公室Agent.exe",
+    "ProductName": "智能办公室 Agent",
+    "ProductVersion": "1.5.6"
+  },
+  "VarFileInfo": {
+    "Translation": {
+      "CharsetID": 1200,
+      "LangID": 2052
+    }
+  }
+}
